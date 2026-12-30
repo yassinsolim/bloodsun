@@ -1,0 +1,323 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["cryptography"]
+# ///
+"""Pairs with a host, streams from it with Moonlight's core library, and checks what arrives.
+
+By default it starts its own Blood Sun on spare ports with a throwaway folder. `--host` tests a
+running host instead, such as Sunshine. Needs a checkout of moonlight-common-c, with submodules, in
+$MOONLIGHT_COMMON.
+"""
+import argparse, array, cmath, datetime, hashlib, http.client, math, os, pathlib, re, secrets, shutil, signal, ssl, statistics, subprocess, sys, tempfile, threading, time, wave
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.x509.oid import NameOID
+
+HERE = pathlib.Path(__file__).resolve().parent
+BUILD = pathlib.Path(tempfile.gettempdir()) / "bloodsun-e2e"
+
+
+def build():
+    source = os.environ.get("MOONLIGHT_COMMON") or sys.exit("Set MOONLIGHT_COMMON to a checkout of moonlight-common-c")
+    BUILD.mkdir(exist_ok=True)
+    lib = BUILD / "core"
+    if not (lib / "libmoonlight-common-c.a").exists():
+        subprocess.run(["cmake", "-S", source, "-B", lib, "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_BUILD_TYPE=Release"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["cmake", "--build", lib, "-j"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["clang", "-O2", "-w", HERE / "client.c", f"-I{source}/src", "-I/opt/homebrew/include", "-L/opt/homebrew/lib",
+                    lib / "libmoonlight-common-c.a", lib / "enet/libenet.a", "-lcrypto", "-lssl", "-lopus", "-lexpat", "-o", BUILD / "client"], check=True)
+    subprocess.run(["clang", "-O2", "-w", "-fobjc-arc", HERE / "clock.m", "-framework", "AppKit", "-framework", "QuartzCore", "-o", BUILD / "clock"], check=True)
+
+
+class Client:
+    """The part of Moonlight that isn't in its core library: certificates, pairing and launching."""
+
+    def __init__(self, host, port, folder):
+        self.host, self.port = host, port
+        self.pem = folder / "client.pem"
+        if self.pem.exists():
+            data = self.pem.read_bytes()
+            self.key = serialization.load_pem_private_key(data, None)
+            self.cert = x509.load_pem_x509_certificate(data)
+        else:
+            self.key = rsa.generate_private_key(65537, 2048)
+            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "NVIDIA GameStream Client")])
+            now = datetime.datetime.now(datetime.UTC)
+            self.cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(self.key.public_key())
+                         .serial_number(1).not_valid_before(now - datetime.timedelta(1)).not_valid_after(now + datetime.timedelta(3650)).sign(self.key, hashes.SHA256()))
+            self.pem.write_bytes(self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption())
+                                 + self.cert.public_bytes(serialization.Encoding.PEM))
+
+    def get(self, path, secure=False, timeout=130, **query):
+        if secure:
+            context = ssl._create_unverified_context()
+            context.load_cert_chain(self.pem)
+            link = http.client.HTTPSConnection(self.host, self.port - 5, timeout=timeout, context=context)
+        else:
+            link = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        query = {"uniqueid": "0123456789ABCDEF", "uuid": secrets.token_hex(16), **query}
+        link.request("GET", f"/{path}?" + "&".join(f"{k}={v}" for k, v in query.items()))
+        return link.getresponse().read().decode()
+
+    def pair(self, pin, give_pin):
+        """Returns whether the host accepted the PIN. `give_pin` types it in on the host."""
+        salt = secrets.token_bytes(16)
+        cipher = Cipher(algorithms.AES(hashlib.sha256(salt + pin.encode()).digest()[:16]), modes.ECB())
+        seal = lambda data: (lambda e: e.update(data) + e.finalize())(cipher.encryptor())
+        unseal = lambda data: (lambda d: d.update(data) + d.finalize())(cipher.decryptor())
+        threading.Timer(1.0, give_pin).start()
+        cert_pem = self.cert.public_bytes(serialization.Encoding.PEM)
+        page = self.get("pair", devicename="roth", updateState=1, phrase="getservercert", salt=salt.hex(), clientcert=cert_pem.hex())
+        if field(page, "paired") != "1":
+            return False
+        server = x509.load_pem_x509_certificate(bytes.fromhex(field(page, "plaincert")))
+        challenge = secrets.token_bytes(16)
+        page = self.get("pair", devicename="roth", updateState=1, clientchallenge=seal(challenge).hex())
+        answer = unseal(bytes.fromhex(field(page, "challengeresponse")))
+        server_hash, server_challenge = answer[:32], answer[32:48]
+        secret = secrets.token_bytes(16)
+        mine = hashlib.sha256(server_challenge + self.cert.signature + secret).digest()
+        page = self.get("pair", devicename="roth", updateState=1, serverchallengeresp=seal(mine).hex())
+        proof = bytes.fromhex(field(page, "pairingsecret"))
+        server.public_key().verify(proof[16:], proof[:16], padding.PKCS1v15(), hashes.SHA256())
+        knows_pin = hashlib.sha256(challenge + server.signature + proof[:16]).digest() == server_hash
+        signature = self.key.sign(secret, padding.PKCS1v15(), hashes.SHA256())
+        page = self.get("pair", devicename="roth", updateState=1, clientpairingsecret=(secret + signature).hex())
+        if field(page, "paired") != "1":
+            return False
+        assert knows_pin, "the host didn't prove that it knows the PIN"
+        return field(self.get("pair", secure=True, devicename="roth", updateState=1, phrase="pairchallenge"), "paired") == "1"
+
+    def stream(self, folder, width, height, fps, kbps, seconds, **env):
+        info = self.get("serverinfo", secure=True)
+        app = re.search(r"<ID>(\d+)</ID>", self.get("applist", secure=True)).group(1)
+        key, key_id = secrets.token_hex(16), secrets.randbelow(2**31)
+        verb = "resume" if field(info, "currentgame") != "0" else "launch"
+        page = self.get(verb, secure=True, appid=app, mode=f"{width}x{height}x{fps}", additionalStates=1, sops=0, rikey=key,
+                        rikeyid=key_id, localAudioPlayMode=1, surroundAudioInfo=196610, corever=1)
+        url = field(page, "sessionUrl0")
+        assert url, page
+        folder.mkdir(exist_ok=True)
+        run = subprocess.run([BUILD / "client", self.host, url, field(info, "ServerCodecModeSupport"), key, str(key_id),
+                              *map(str, (width, height, fps, kbps, seconds)), folder], env={**os.environ, **env}, capture_output=True, text=True)
+        return run.stdout
+
+
+def usage(pid):
+    """CPU seconds used so far, and megabytes of memory."""
+    minutes, rss = subprocess.run(["ps", "-o", "cputime=,rss=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    cpu = 0.0
+    for part in minutes.split(":"):
+        cpu = cpu * 60 + float(part)
+    return cpu, int(rss) / 1024
+
+
+class Desk:
+    """Watches this Mac's mouse and key presses."""
+
+    def __init__(self):
+        import ctypes
+        self.lib = lib = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        class Point(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+        lib.CGEventCreate.restype = ctypes.c_void_p
+        lib.CGEventGetLocation.argtypes, lib.CGEventGetLocation.restype = [ctypes.c_void_p], Point
+        lib.CGEventSourceCounterForEventType.restype = ctypes.c_uint32
+        self.xs, self.keys, self.on = [], self.count(), True
+        self.thread = threading.Thread(target=self.watch)
+        self.thread.start()
+
+    def count(self):
+        return self.lib.CGEventSourceCounterForEventType(1, 10)  # key presses that the HID system saw
+
+    def watch(self):
+        while self.on:
+            self.xs.append(self.lib.CGEventGetLocation(self.lib.CGEventCreate(None)).x)
+            time.sleep(0.02)
+
+    def stop(self):
+        self.on = False
+        self.thread.join()
+        return f"mouse went {max(self.xs) - self.xs[0]:.0f} points right and came back to {self.xs[-1] - self.xs[0]:+.0f}, key presses {self.count() - self.keys}"
+
+
+def loudest(folder):
+    """The strongest frequency in the recorded sound, and its level."""
+    rate, size = 48000, 48000
+    data = array.array("h", (folder / "sound.pcm").read_bytes())[::2]
+    part = data[len(data) // 2:][:size]
+    power = lambda f: abs(sum(v * cmath.exp(-2j * cmath.pi * f * n / rate) for n, v in enumerate(part[:4800]))) / 2400
+    best = max(range(100, 2000, 10), key=power)
+    return f"strongest tone {best} Hz at {20 * math.log10(max(power(best), 1e-9) / 32768):.0f} dB"
+
+
+def field(page, name):
+    found = re.search(rf"<{name}>([^<]*)</{name}>", page)
+    return found.group(1) if found else ""
+
+
+def read_clock(folder, codec, width, height, screen):
+    """The delay in milliseconds for each frame that shows the clock."""
+    scale = min(width / screen[0], height / screen[1])
+    left, bottom = (width - screen[0] * scale) / 2, height - (height - screen[1] * scale) / 2
+    y = int(bottom - 8 * scale)
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-f", codec, "-i", folder / "video.bin", "-vf", f"crop={width}:2:0:{y & ~1}", "-fps_mode", "passthrough",
+                          "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True)
+    errors = raw.stderr.decode().strip()
+    rows = [line.split(",") for line in (folder / "frames.csv").read_text().splitlines()]
+    delays, shown = [], []
+    for i, row in enumerate(rows[:len(raw.stdout) // (width * 2)]):
+        line = raw.stdout[i * width * 2:][:width]
+        cells = [line[int(left + (c + 0.5) * 8 * scale)] for c in range(26)]
+        if cells[0] < 150 or cells[1] > 100 or any(100 < c < 150 for c in cells):
+            continue
+        drawn = sum((c > 125) << (23 - n) for n, c in enumerate(cells[2:]))
+        shown.append(drawn)
+        delays.append((int(row[3]) / 1e6 - drawn) % 2**24)
+    return delays, len(set(shown)), len(raw.stdout) // (width * 2), errors
+
+
+def report(name, out, folder, codec, size, seconds, screen):
+    rows = [list(map(int, line.split(","))) for line in (folder / "frames.csv").read_text().splitlines()]
+    delays, distinct, decoded, errors = read_clock(folder, codec, *size, screen)
+    delays = [d for d in delays if d < 1000][30:]
+    host = [r[4] / 10 for r in rows[30:]]
+    kbps = sum(r[2] for r in rows) * 8 / 1000 / seconds
+    print(f"== {name}\n{out.strip()}")
+    print(f"frames={len(rows)} decoded={decoded} keyframes={sum(r[1] for r in rows)} distinct={distinct / seconds:.1f}/s video={kbps / 1000:.1f} Mbit/s")
+    if delays:
+        q = statistics.quantiles(delays, n=100)
+        print(f"drawn to arrived: median {statistics.median(delays):.1f} ms, 95% {q[94]:.1f} ms, 99% {q[98]:.1f} ms")
+    if host:
+        print(f"captured to sent: median {statistics.median(host):.1f} ms, 95% {statistics.quantiles(host, n=20)[18]:.1f} ms")
+    if errors:
+        print("decoder errors:", errors.splitlines()[:3], len(errors.splitlines()))
+    return len(rows), decoded, errors
+
+
+def check_endings(client, folder, server):
+    small = (1280, 720, 60, 10000)
+    busy = lambda: field(client.get("serverinfo", secure=True), "currentgame") != "0"
+    assert not busy(), "the session outlived its client"
+
+    client.stream(folder / "vanish", *small, 2, VANISH="1")
+    gone = time.monotonic()
+    assert busy(), "the session ended before the client could come back"
+    while busy():
+        assert time.monotonic() - gone < 15, "the host never noticed that the client was gone"
+        time.sleep(0.5)
+    print(f"== a client that vanished was noticed after {time.monotonic() - gone:.0f} s")
+
+    first = {}
+    thread = threading.Thread(target=lambda: first.update(out=client.stream(folder / "first", *small, 10)))
+    thread.start()
+    time.sleep(3)
+    second = client.stream(folder / "second", *small, 3)
+    thread.join()
+    assert "ended=1 code=0" in first["out"], first["out"]
+    assert "ended=0" in second and len((folder / "second/frames.csv").read_text().splitlines()) > 50, second
+    print("== a second client took over, and the first was told that its session ended")
+
+    before = usage(server.pid)[1]
+    for _ in range(12):
+        assert "ended=0" in client.stream(folder / "again", *small, 1)
+    print(f"== 12 more sessions: {before:.0f} MB before, {usage(server.pid)[1]:.0f} MB after")
+
+    last = {}
+    thread = threading.Thread(target=lambda: last.update(out=client.stream(folder / "last", *small, 10)))
+    thread.start()
+    time.sleep(3)
+    server.send_signal(signal.SIGINT)
+    assert server.wait(5) == 0, "Ctrl-C didn't stop the host cleanly"
+    thread.join()
+    assert "ended=1 code=0" in last["out"], last["out"]
+    print("== Ctrl-C ended the stream, and the client was told")
+
+
+def main():
+    options = argparse.ArgumentParser()
+    options.add_argument("--binary", default="./bloodsun")
+    options.add_argument("--host", help="test this running host, HOST:PORT")
+    options.add_argument("--folder", type=pathlib.Path, help="keep the client's certificate and the recordings here")
+    options.add_argument("--pid", type=int, help="the running host's process, to measure its CPU use")
+    options.add_argument("--seconds", type=int, default=8)
+    options.add_argument("--only", help="run just this stream")
+    options.add_argument("--input", action="store_true", help="also move the mouse a little and press F13")
+    options.add_argument("--sound", action="store_true", help="also play a quiet 440 Hz tone and look for it")
+    o = options.parse_args()
+    build()
+    folder = o.folder or pathlib.Path(tempfile.mkdtemp())
+    folder.mkdir(exist_ok=True)
+    server = None
+    host, port = "127.0.0.1", 50989
+    if o.host:
+        host, port = o.host.split(":")[0], int(o.host.split(":")[1])
+    else:
+        env = {**os.environ, "BLOODSUN_HOME": str(folder / "home"), "BLOODSUN_PORT": str(port), "BLOODSUN_NAME": "Blood Sun test"}
+        shutil.rmtree(folder / "home", ignore_errors=True)
+        log = open(folder / "server.log", "w")
+        server = subprocess.Popen([o.binary], env=env, stdout=log, stderr=log)
+        time.sleep(1.5)
+    try:
+        client = Client(host, port, folder)
+        if server:
+            stranger = client.get("launch", secure=True, appid=1)
+            assert 'status_code="401"' in stranger, stranger
+            assert "404" in client.get("launch", appid=1)
+            give = lambda pin: lambda: subprocess.run([o.binary, "pin", pin, "Test client"], env=env, check=True)
+            assert not client.pair("1234", give("4321")), "a wrong PIN was accepted"
+            assert 'status_code="401"' in client.get("applist", secure=True), "a failed pairing let the client in"
+            assert client.pair("1234", give("1234")), "the right PIN was refused"
+            print("pairing ok")
+        streams = {
+            "HEVC 1080p60": ((1920, 1080, 60, 20000), "hevc", {}),
+            "H.264 1080p60": ((1920, 1080, 60, 20000), "h264", {"H264": "1"}),
+            "HEVC 4K60 at 80 Mbit/s": ((3840, 2160, 60, 80000), "hevc", {}),
+            "HEVC 1080p120": ((1920, 1080, 120, 40000), "hevc", {}),
+            "HEVC 4K60 at 150 Mbit/s, noise": ((3840, 2160, 60, 150000), "hevc", {}),
+            "HEVC 1080p60 with 5% loss, noise": ((1920, 1080, 60, 20000), "hevc", {"LOSS": "5"}),
+            "HEVC, unencrypted, 5.1": ((1920, 1080, 60, 20000), "hevc", {"PLAIN": "1", "SURROUND": "1"}),
+        }
+        for name, (settings, codec, extra) in streams.items():
+            if o.only and o.only != name:
+                continue
+            clock = subprocess.Popen([BUILD / "clock", str(o.seconds + 6), "300" if "noise" in name else "16"], stdout=subprocess.PIPE, text=True)
+            screen = tuple(map(float, clock.stdout.readline().split()))
+            if o.input:
+                extra = {**extra, "INPUT": "1"}
+            pid = server.pid if server else o.pid
+            before = usage(pid) if pid else None
+            desk = Desk() if o.input else None
+            if o.sound:
+                with wave.open(str(folder / "tone.wav"), "wb") as w:
+                    w.setparams((1, 2, 48000, 0, "NONE", ""))
+                    w.writeframes(array.array("h", [int(16000 * math.sin(2 * math.pi * 440 * n / 48000)) for n in range(48000 * o.seconds)]).tobytes())
+                tone = subprocess.Popen(["afplay", "-v", "0.02", folder / "tone.wav"])
+            out = client.stream(folder / re.sub(r"\W+", "-", name), *settings, o.seconds, **extra)
+            clock.terminate()
+            if pid:
+                after = usage(pid)
+                out += f"host: {(after[0] - before[0]) / o.seconds * 100:.1f}% of a core, {after[1]:.0f} MB"
+            if desk:
+                out += "\n" + desk.stop()
+            if o.sound:
+                tone.terminate()
+                out += "\n" + loudest(folder / re.sub(r"\W+", "-", name))
+            count, decoded, errors = report(name, out, folder / re.sub(r"\W+", "-", name), codec, settings[:2], o.seconds, screen)
+            if server:
+                assert count > o.seconds * 10, "too few frames"
+                if "loss" not in name:
+                    assert decoded == count and not errors, "the video is damaged"
+            time.sleep(1)
+        if server and not o.only:
+            check_endings(client, folder, server)
+    finally:
+        if server:
+            server.terminate()
+            print("== server log\n" + (folder / "server.log").read_text())
+
+
+main()

@@ -1,0 +1,252 @@
+/// The RTSP handshake, in which the client describes the stream it wants. Every message is
+/// encrypted with the key from the launch request, so nobody else can take the session.
+namespace bloodsun.rtsp
+
+@derive(Eq, Show)
+pub struct Request {
+    method: str
+    target: str
+    sequence: str
+    body: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    width: u32
+    height: u32
+    fps: u32
+    kbps: u32
+    hevc: bool
+    /// Bit 0 is full range, and the bits above it are the colour space.
+    csc: u32
+    packet_size: u64
+    min_parity: u64
+    channels: u64
+    high_quality: bool
+    /// Milliseconds of sound in a packet.
+    packet_ms: u32
+    encrypt_video: bool
+    encrypt_audio: bool
+}
+
+/// Encryption the client can turn on: control messages, video and audio.
+priv const CONTROL: u64 = 1
+priv const VIDEO: u64 = 2
+priv const AUDIO: u64 = 4
+
+pub fn parse(text: str) -> Option<Request> {
+    let parts = (try text.split_once("\r\n\r\n")).ok()?
+    let lines = parts.before.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("RTSP/") { return .None }
+    let sequence = "0"
+    for line in lines {
+        if (try line.split_once(":")).ok() is .Some(option) {
+            if option.before == "CSeq" { sequence = option.after.trim() }
+        }
+    }
+    .Some(Request { method: words[0].clone(), target: words[1].clone(), sequence, body: parts.after.clone() })
+}
+
+/// The value of `a=name:value` in a stream description.
+priv fn attribute(body: str, name: str) -> Option<str> {
+    let start = "a=$name:"
+    for line in body.lines() {
+        if line.starts_with(start) { return .Some(line.replace(start, "").trim()) }
+    }
+    .None
+}
+
+priv fn number(body: str, name: str) -> Option<u64> {
+    let text = attribute(body, name)?
+    (try std.text.parse_u64(text)).ok()
+}
+
+/// `.None` when something is missing, out of range or not supported.
+pub fn Settings.parse(body: str) -> Option<Settings> {
+    let width = number(body, "x-nv-video[0].clientViewportWd")?
+    let height = number(body, "x-nv-video[0].clientViewportHt")?
+    let fps = number(body, "x-nv-video[0].maxFPS")?
+    let packet_size = number(body, "x-nv-video[0].packetSize")?
+    let min_parity = number(body, "x-nv-vqos[0].fec.minRequiredFecPackets") ?? 0
+    let codec = number(body, "x-nv-vqos[0].bitStreamFormat") ?? 0
+    let channels = number(body, "x-nv-audio.surround.numChannels")?
+    let packet_ms = number(body, "x-nv-aqos.packetDuration") ?? 5
+    let encryption = number(body, "x-ss-general.encryptionEnabled") ?? 0
+    let high_quality = channels == 2 || (number(body, "x-nv-audio.surround.AudioQuality") ?? 0) == 1
+
+    let sane = width >= 64 && width <= 8192 && height >= 64 && height <= 8192 && fps >= 1 && fps <= 480
+        && packet_size >= 256 && packet_size <= 4096 && min_parity <= 64 && codec <= 1
+        && (packet_ms == 5 || packet_ms == 10)
+        && (channels == 2 || channels == 6 || channels == 8)
+        && encryption & CONTROL != 0
+    if !sane { return .None }
+
+    // The client's number is for everything it receives, so take off parity, sound and overhead.
+    let kbps = number(body, "x-nv-vqos[0].bw.maximumBitrateKbps") ?? 10_000
+    let total = number(body, "x-ml-video.configuredBitrateKbps") ?? 0
+    if total > 0 {
+        kbps = std.num.min(total, 1_000_000) * 80 / 100
+        kbps -= std.num.min((if high_quality { 256 } else { 96 }) * channels, kbps / 5)
+        kbps -= std.num.min(500, kbps / 10)
+    }
+    .Some(Settings {
+        width: (width & ~1).to_u32(),
+        height: (height & ~1).to_u32(),
+        fps: fps.to_u32(),
+        kbps: std.num.clamp(kbps, 500, 800_000).to_u32(),
+        hevc: codec == 1,
+        csc: (number(body, "x-nv-video[0].encoderCscMode") ?? 0).to_u32(),
+        packet_size,
+        min_parity,
+        channels,
+        high_quality,
+        packet_ms: packet_ms.to_u32(),
+        encrypt_video: encryption & VIDEO != 0,
+        encrypt_audio: encryption & AUDIO != 0,
+    })
+}
+
+priv fn describe() -> str {
+    let lines = [
+        "a=x-ss-general.featureFlags:0",
+        "a=x-ss-general.encryptionSupported:${CONTROL | VIDEO | AUDIO}",
+        "a=x-ss-general.encryptionRequested:$CONTROL",
+        "sprop-parameter-sets=AAAAAU",
+        // Channels, streams, coupled streams, then the order of the channels. The first line of
+        // each pair is for normal quality, and the client moves its fourth channel to the end.
+        "a=fmtp:97 surround-params=21101",
+        "a=fmtp:97 surround-params=642012453",
+        "a=fmtp:97 surround-params=660012345",
+        "a=fmtp:97 surround-params=85301245673",
+        "a=fmtp:97 surround-params=88001234567",
+    ]
+    let out = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn reply(status: str, sequence: str, options: str, body: str) -> str {
+    "RTSP/1.0 $status\r\nCSeq: $sequence\r\n$options\r\n$body"
+}
+
+priv fn setup(h: bloodsun.Host, launch: bloodsun.Launch, r: Request) -> str {
+    let session = "Session: DEADBEEFCAFE;timeout = 90\r\n"
+    let ping = "X-SS-Ping-Payload: ${launch.ping}\r\n"
+    if r.target.contains("streamid=video") {
+        reply("200 OK", r.sequence, "${session}Transport: server_port=${h.port + 9}\r\n$ping", "")
+    } else if r.target.contains("streamid=audio") {
+        reply("200 OK", r.sequence, "${session}Transport: server_port=${h.port + 11}\r\n$ping", "")
+    } else if r.target.contains("streamid=control") {
+        let data = "X-SS-Connect-Data: ${launch.connect_data}\r\n"
+        reply("200 OK", r.sequence, "${session}Transport: server_port=${h.port + 10}\r\n$data", "")
+    } else {
+        reply("404 NOT FOUND", r.sequence, "", "")
+    }
+}
+
+priv fn handle(h: bloodsun.Host, state: Mutex<bloodsun.State>, starts: std.sync.Channel<bloodsun.Stream>, launch: bloodsun.Launch, r: Request) -> str needs { std.sys.Clock, std.sys.Stdio } {
+    if r.method == "OPTIONS" || r.method == "PLAY" { return reply("200 OK", r.sequence, "", "") }
+    if r.method == "DESCRIBE" { return reply("200 OK", r.sequence, "", describe()) }
+    if r.method == "SETUP" { return setup(h, launch, r) }
+    if r.method != "ANNOUNCE" { return reply("404 NOT FOUND", r.sequence, "", "") }
+    let .Some(settings) = Settings.parse(r.body) else {
+        bloodsun.log("The client asked for a stream that isn't supported")
+        return reply("400 BAD REQUEST", r.sequence, "", "")
+    }
+    h.begin(state, starts, launch, settings)
+    reply("200 OK", r.sequence, "", "")
+}
+
+priv const HEADER: u64 = 24
+priv const ENCRYPTED: u32 = 0x8000_0000
+priv const MAX_MESSAGE: u64 = 16384
+
+priv fn read_exactly(fd: std.os.Fd, mut into: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Net } {
+    while into.len() < count {
+        let n = try { std.sys.Net.recv_upto(fd, mut into, count - into.len())? } catch {
+            std.sys.IoError { kind: _, path: _ } => return false,
+        }
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// One connection carries one request.
+priv fn answer(h: bloodsun.Host, state: Mutex<bloodsun.State>, starts: std.sync.Channel<bloodsun.Stream>, fd: std.os.Fd)
+    needs { bloodsun.Crypto, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+{
+    let now = std.sys.Clock.now()
+    let waiting: Option<bloodsun.Launch> = state.with { mut s => s.launch.clone() }
+    let .Some(launch) = waiting else { return }
+    if launch.expires < now { return }
+
+    let message = std.bytes.Bytes.with_capacity(2048)
+    if !read_exactly(fd, mut message, HEADER) { return }
+    let r = std.bytes.Reader.new(message.view_of())
+    let kind = r.u32_be() ?? 0
+    let sequence = r.u32_be() ?? 0
+    let length = (kind & ~ENCRYPTED).to_u64()
+    if kind & ENCRYPTED == 0 || length > MAX_MESSAGE { return }
+    if !read_exactly(fd, mut message, HEADER + length) { return }
+
+    try {
+        let iv = bloodsun.crypto.nonce(sequence.to_u64(), 'C', 'R')
+        let plain = bloodsun.crypto.open(launch.key, iv, message.view_range(8, HEADER + length))?
+        let .Some(request) = parse(std.text.from_utf8_lossy(plain)) else { return }
+        let text = handle(h, state, starts, launch, request)
+        let number: u32 = state.with { mut s =>
+            if s.launch is .Some(l) {
+                let count = l.replies + 1
+                s.launch = .Some(bloodsun.Launch { replies: count, ..l.clone() })
+                count
+            } else { 0 }
+        }
+        if number == 0 { return }
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(ENCRYPTED | text.len().to_u32())
+        out.push_u32_be(number)
+        bloodsun.crypto.seal(launch.key, bloodsun.crypto.nonce(number.to_u64(), 'H', 'R'), text, mut out)?
+        std.sys.Net.send(fd, out.view_of())?
+    } catch {
+        bloodsun.crypto.Refused {} | std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+pub fn serve(h: bloodsun.Host, state: Mutex<bloodsun.State>, starts: std.sync.Channel<bloodsun.Stream>, listener: std.os.Fd)
+    needs { bloodsun.Crypto, bloodsun.Link, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+{
+    while true {
+        try {
+            let fd = std.sys.Net.accept(listener)?
+            let _ = bloodsun.Link.fd_timeout(fd.borrow().raw_fd(), 5000)
+            answer(h, state, starts, fd)
+            std.sys.Net.close_quiet(move fd)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => std.sys.Clock.sleep(std.time.millis(100)),
+        }
+    }
+}
+
+test "requests" {
+    let r = parse("SETUP streamid=video/0/0 RTSP/1.0\r\nCSeq: 4\r\nHost: 10.0.0.2\r\n\r\nbody")
+    assert r == Option.Some(Request { method: "SETUP", target: "streamid=video/0/0", sequence: "4", body: "body" })
+    assert parse("SETUP streamid=video/0/0 RTSP/1.0\r\nCSeq: 4\r\n") == Option<Request>.None
+}
+
+test "stream settings" {
+    let body = "v=0\r\na=x-nv-video[0].clientViewportWd:1920 \r\na=x-nv-video[0].clientViewportHt:1080 \r\na=x-nv-video[0].maxFPS:60 \r\na=x-nv-video[0].packetSize:1392 \r\na=x-nv-vqos[0].bitStreamFormat:1 \r\na=x-nv-audio.surround.numChannels:2 \r\na=x-ml-video.configuredBitrateKbps:20000 \r\na=x-ss-general.encryptionEnabled:5 \r\na=x-nv-video[0].encoderCscMode:2 \r\n"
+    let .Some(s) = Settings.parse(body) else { fail std.NotFound {} }
+    assert s.width == 1920 && s.height == 1080 && s.fps == 60 && s.hevc && s.csc == 2
+    assert s.kbps == 14_988
+    assert s.encrypt_audio && !s.encrypt_video
+    // Control encryption is required, and the size has to make sense.
+    assert Settings.parse(body.replace("Enabled:5", "Enabled:4")) is .None
+    assert Settings.parse(body.replace("Wd:1920", "Wd:0")) is .None
+    // An absurd bit rate is brought down to the limit.
+    let .Some(fast) = Settings.parse(body.replace("Kbps:20000", "Kbps:18446744073709551615")) else { fail std.NotFound {} }
+    assert fast.kbps <= 800_000
+}

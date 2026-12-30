@@ -1,0 +1,95 @@
+/// What this computer is, and what its threads share.
+namespace bloodsun
+
+/// A client that may connect next, from its launch request.
+pub struct Launch {
+    /// The AES key for everything in the session.
+    key: Vec<u8>
+    /// The number the sound's encryption starts from.
+    key_id: u32
+    /// What the client's first video and audio packets have to say.
+    ping: str
+    /// What the client's control connection has to say.
+    connect_data: u32
+    /// Replies sent so far, for the RTSP nonces.
+    replies: u32
+    /// On the monotonic clock.
+    expires: u64
+}
+
+/// A session the client has fully described.
+pub struct Stream {
+    id: u64
+    key: Vec<u8>
+    key_id: u32
+    ping: str
+    connect_data: u32
+    settings: bloodsun.rtsp.Settings
+}
+
+/// What changes. One lock guards all of it.
+pub struct State {
+    pairing: Option<bloodsun.pair.Pairing>
+    launch: Option<Launch>
+    stream: Option<Stream>
+    last_id: u64
+}
+
+/// What stays the same while the program runs, and the numbers that say what it's doing.
+pub struct Host {
+    /// Shown in Moonlight.
+    name: str
+    /// Tells Moonlight whether it has met this computer before.
+    uuid: str
+    dir: str
+    cert: str
+    key: str
+    /// The base port. Every other port is a fixed distance from it.
+    port: u16
+    /// The running session's id, or 0. Changing it ends the session.
+    live: Atomic<u64>
+    /// When the client was last heard from.
+    heard: Atomic<u64>
+    /// The session that wants a keyframe, or 0.
+    keyframe: Atomic<u64>
+}
+
+pub const SECOND: u64 = 1_000_000_000
+
+pub fn Host.is_live(h: Host, id: u64) -> bool { h.live.load(.Acquire) == id }
+
+/// Ends the session `id`, unless another one has already replaced it.
+pub fn Host.end(h: Host, id: u64) {
+    let _ = h.live.compare_exchange(id, 0, .AcqRel, .Acquire)
+}
+
+/// Starts a session and ends the one before it.
+pub fn Host.begin(
+    h: Host,
+    state: Mutex<State>,
+    starts: std.sync.Channel<Stream>,
+    launch: Launch,
+    settings: bloodsun.rtsp.Settings,
+)
+    needs { std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    let stream = state.with { mut s =>
+        s.last_id += 1
+        let stream = Stream {
+            id: s.last_id,
+            key: launch.key.clone(),
+            key_id: launch.key_id,
+            ping: launch.ping.clone(),
+            connect_data: launch.connect_data,
+            settings,
+        }
+        s.stream = .Some(stream.clone())
+        stream
+    }
+    h.heard.store(now, .Release)
+    h.live.store(stream.id, .Release)
+    let _ = starts.send(move stream)
+}
+
+pub fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }

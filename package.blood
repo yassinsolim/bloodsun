@@ -1,0 +1,53 @@
+Package {
+    name: "bloodsun"
+    version: "0.1.0"
+    entry: "bloodsun.main"
+    ffi: Ffi {
+        symbols: ["bs_*"]
+        common: Link {
+            c_sources: [
+                "native/crypto.c",
+                "native/net.c",
+                "vendor/enet/callbacks.c",
+                "vendor/enet/compress.c",
+                "vendor/enet/host.c",
+                "vendor/enet/list.c",
+                "vendor/enet/packet.c",
+                "vendor/enet/peer.c",
+                "vendor/enet/protocol.c",
+                "vendor/enet/unix.c",
+            ]
+            include_dirs: ["vendor/enet/include"]
+            libs: ["ssl", "crypto", "opus"]
+        }
+        macos: Link {
+            c_sources: ["native/mac/capture.m", "native/mac/input.m"]
+            c_flags: [
+                "-O2",
+                "-fobjc-arc",
+                "-I/opt/homebrew/include",
+                "-DHAS_FCNTL=1",
+                "-DHAS_IOCTL=1",
+                "-DHAS_POLL=1",
+                "-DHAS_GETNAMEINFO=1",
+                "-DHAS_GETADDRINFO=1",
+                "-DHAS_INET_PTON=1",
+                "-DHAS_INET_NTOP=1",
+                "-DHAS_MSGHDR_FLAGS=1",
+                "-DHAS_SOCKLEN_T=1",
+            ]
+            frameworks: [
+                "AppKit",
+                "ApplicationServices",
+                "CoreFoundation",
+                "CoreMedia",
+                "CoreVideo",
+                "Foundation",
+                "IOKit",
+                "ScreenCaptureKit",
+                "VideoToolbox",
+            ]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
+}

@@ -1,0 +1,77 @@
+/// The C functions in `native/`. A negative result means failure. Handles are opaque pointers,
+/// and 0 is never a valid one.
+namespace bloodsun
+
+/// OpenSSL: the server's identity, AES, and TLS connections.
+pub shareable extern service Crypto {
+    fn random(mut out: [u8]) -> i32 = "bs_random"
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "bs_sha256"
+    fn make_identity(mut cert: [u8], mut cert_len: u32, mut key: [u8], mut key_len: u32) -> i32 = "bs_make_identity"
+    fn cert_signature(cert: [u8], mut out: [u8]) -> i32 = "bs_cert_signature"
+    fn cert_fingerprint(cert: [u8], mut out: [u8]) -> i32 = "bs_cert_fingerprint"
+    fn sign(key: [u8], data: [u8], mut out: [u8]) -> i32 = "bs_sign"
+    fn verify(cert: [u8], data: [u8], signature: [u8]) -> i32 = "bs_verify"
+    fn aes_ecb(encrypt: i32, key: [u8], data: [u8], mut out: [u8]) -> i32 = "bs_aes_ecb"
+    fn aes_cbc_seal(key: [u8], iv: [u8], data: [u8], mut out: [u8]) -> i32 = "bs_aes_cbc_seal"
+    fn gcm_seal(key: [u8], iv: [u8], data: [u8], mut out: [u8], mut tag: [u8]) -> i32 = "bs_gcm_seal"
+    fn gcm_open(key: [u8], iv: [u8], data: [u8], tag: [u8], mut out: [u8]) -> i32 = "bs_gcm_open"
+    fn tls_new(cert: [u8], key: [u8]) -> u64 = "bs_tls_new"
+    fn tls_accept(ctx: u64, fd: i32, mut fingerprint: [u8], mut has_peer: u32) -> u64 = "bs_tls_accept"
+    fn tls_read(conn: u64, mut out: [u8]) -> i32 = "bs_tls_read"
+    fn tls_write(conn: u64, data: [u8]) -> i32 = "bs_tls_write"
+    fn tls_close(conn: u64) = "bs_tls_close"
+}
+
+/// Sockets, ENet and Opus.
+pub shareable extern service Link {
+    fn fd_ip(fd: i32, other_side: i32, mut out: [u8]) -> i32 = "bs_fd_ip"
+    fn fd_timeout(fd: i32, ms: u32) -> i32 = "bs_fd_timeout"
+    fn fd_send_buffer(fd: i32, bytes: u32) -> i32 = "bs_fd_send_buffer"
+    fn enet_open(port: u32) -> u64 = "bs_enet_open"
+    fn enet_wait(
+        host: u64,
+        timeout_ms: u32,
+        mut out: [u8],
+        mut len: u32,
+        mut peer: u64,
+        mut connect_data: u32,
+    ) -> i32 = "bs_enet_wait"
+    fn enet_send(host: u64, peer: u64, data: [u8]) -> i32 = "bs_enet_send"
+    fn enet_drop(peer: u64) = "bs_enet_drop"
+    fn opus_new(channels: u32, streams: u32, coupled: u32, mapping: [u8], bitrate: u32) -> u64 = "bs_opus_new"
+    fn opus_encode(encoder: u64, pcm: [f32], frames: u32, mut out: [u8]) -> i32 = "bs_opus_encode"
+    fn opus_free(encoder: u64) = "bs_opus_free"
+}
+
+/// The screen and the system's sound.
+pub shareable extern service Screen {
+    fn allowed() -> i32 = "bs_screen_allowed"
+    fn start(width: u32, height: u32, fps: u32, kbps: u32, hevc: u32, csc: u32, mut err: i32) -> u64 = "bs_capture_start"
+    fn frame(
+        capture: u64,
+        timeout_ms: u32,
+        mut out: [u8],
+        mut len: u32,
+        mut flags: u32,
+        mut captured_ns: u64,
+    ) -> i32 = "bs_capture_frame"
+    fn audio(capture: u64, timeout_ms: u32, mut out: [f32]) -> i32 = "bs_capture_audio"
+    fn keyframe(capture: u64) = "bs_capture_keyframe"
+    fn stop(capture: u64) = "bs_capture_stop"
+    fn free(capture: u64) = "bs_capture_free"
+    fn clock_ns() -> u64 = "bs_clock_ns"
+    fn keep_awake(on: i32) = "bs_keep_awake"
+    fn announce(name: [u8], port: u32) -> i32 = "bs_announce"
+}
+
+/// The mouse and keyboard. Only the control thread may use it.
+pub shareable extern service Input {
+    fn allowed() -> i32 = "bs_input_allowed"
+    fn move_by(dx: i32, dy: i32) = "bs_mouse_move"
+    fn place(x: i32, y: i32, width: i32, height: i32) = "bs_mouse_place"
+    fn button(button: i32, down: i32) = "bs_mouse_button"
+    fn scroll(vertical: i32, horizontal: i32) = "bs_mouse_scroll"
+    fn key(code: i32, down: i32) = "bs_key"
+    fn text(text: [u8]) = "bs_type_text"
+    fn release() = "bs_input_release"
+}

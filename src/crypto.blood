@@ -1,0 +1,94 @@
+/// The OpenSSL calls, with their output buffers sized and their results checked.
+namespace bloodsun.crypto
+
+/// OpenSSL turned the input down: a malformed certificate, a wrong length or a failed check.
+@derive(Copy, Show)
+pub struct Refused {}
+
+priv fn keep(mut out: std.bytes.Bytes, written: i32) fails { Refused } {
+    if written < 0 { fail Refused {} }
+    out.truncate(written.to_u64())
+}
+
+pub fn random(count: u64) -> Vec<u8> needs { bloodsun.Crypto } fails { Refused } {
+    let out = std.bytes.Bytes.zeroed(count)
+    if bloodsun.Crypto.random(mut out.slice_mut(0, count)) < 0 { fail Refused {} }
+    out.into_vec()
+}
+
+pub fn sha256(data: [u8]) -> Vec<u8> needs { bloodsun.Crypto } fails { Refused } {
+    let out = std.bytes.Bytes.zeroed(32)
+    keep(mut out, bloodsun.Crypto.sha256(data, mut out.slice_mut(0, 32)))?
+    out.into_vec()
+}
+
+/// AES-128-ECB, which only pairing uses.
+pub fn ecb(encrypt: bool, key: [u8], data: [u8]) -> Vec<u8> needs { bloodsun.Crypto } fails { Refused } {
+    let out = std.bytes.Bytes.zeroed(data.len())
+    let n = bloodsun.Crypto.aes_ecb(if encrypt { 1 } else { 0 }, key, data, mut out.slice_mut(0, data.len()))
+    keep(mut out, n)?
+    out.into_vec()
+}
+
+/// The signature inside a PEM certificate.
+pub fn cert_signature(cert: str) -> Vec<u8> needs { bloodsun.Crypto } fails { Refused } {
+    let out = std.bytes.Bytes.zeroed(1024)
+    keep(mut out, bloodsun.Crypto.cert_signature(cert, mut out.slice_mut(0, 1024)))?
+    out.into_vec()
+}
+
+/// The SHA-256 of a certificate, in hex.
+pub fn fingerprint(cert: str) -> str needs { bloodsun.Crypto } fails { Refused } {
+    let out = std.bytes.Bytes.zeroed(32)
+    keep(mut out, bloodsun.Crypto.cert_fingerprint(cert, mut out.slice_mut(0, 32)))?
+    std.text.to_hex(out.into_vec())
+}
+
+pub fn sign(key: str, data: [u8]) -> Vec<u8> needs { bloodsun.Crypto } fails { Refused } {
+    let out = std.bytes.Bytes.zeroed(1024)
+    keep(mut out, bloodsun.Crypto.sign(key, data, mut out.slice_mut(0, 1024)))?
+    out.into_vec()
+}
+
+/// A 12-byte AES-GCM nonce: a counter, then who sent it and on which stream.
+pub fn nonce(counter: u64, from: u8, stream: u8) -> [u8; 12] {
+    let iv: [u8; 12] = [0; 12]
+    for i in 0..8 { iv[i] = (counter >> (i * 8)).to_u8() }
+    iv[10] = from
+    iv[11] = stream
+    iv
+}
+
+/// Appends the tag, then the ciphertext.
+pub fn seal(key: [u8], iv: [u8], data: [u8], mut out: std.bytes.Bytes) needs { bloodsun.Crypto } fails { Refused } {
+    let at = out.len()
+    let tag: [u8; 16] = [0; 16]
+    out.resize(at + 16 + data.len(), 0)
+    let end = out.len()
+    if bloodsun.Crypto.gcm_seal(key, iv, data, mut out.slice_mut(at + 16, end), mut tag) < 0 { fail Refused {} }
+    out.copy_from_slice(at, tag, 0, 16)
+}
+
+/// Opens a tag followed by its ciphertext.
+pub fn open(key: [u8], iv: [u8], sealed: [u8]) -> Vec<u8> needs { bloodsun.Crypto } fails { Refused } {
+    if sealed.len() < 16 { fail Refused {} }
+    let out = std.bytes.Bytes.zeroed(sealed.len() - 16)
+    let size = out.len()
+    let n = bloodsun.Crypto.gcm_open(key, iv, sealed[16..], sealed[..16], mut out.slice_mut(0, size))
+    keep(mut out, n)?
+    out.into_vec()
+}
+
+test "a sealed message opens only with the same nonce" {
+    provide { bloodsun.Crypto } {
+        let key = random(16)?
+        let sealed = std.bytes.Bytes.new()
+        seal(key, nonce(7, 'H', 'C'), b"hello", mut sealed)?
+        assert open(key, nonce(7, 'H', 'C'), sealed)? == b"hello"
+        let other = try {
+            let _ = open(key, nonce(8, 'H', 'C'), sealed)?
+            true
+        } catch { Refused {} => false }
+        assert !other
+    }
+}

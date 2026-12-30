@@ -1,0 +1,108 @@
+/// Turns encoded sound into RTP packets with error correction.
+namespace bloodsun.audio
+
+priv const DATA: u64 = 4
+priv const PARITY: u64 = 2
+/// Room for one encoded packet, a multiple of the AES block size.
+pub const MAX_PACKET: u64 = 1408
+
+/// How Opus splits the channels up.
+@derive(Copy)
+pub struct Layout {
+    channels: u32
+    streams: u32
+    coupled: u32
+    bitrate: u32
+}
+
+pub const MAPPING: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+
+/// The layout for a channel count, as the RTSP description promises it.
+pub fn Layout.of(channels: u64, high_quality: bool) -> Option<Layout> {
+    match channels {
+        2 => .Some(Layout { channels: 2, streams: 1, coupled: 1, bitrate: if high_quality { 512_000 } else { 96_000 } }),
+        6 if high_quality => .Some(Layout { channels: 6, streams: 6, coupled: 0, bitrate: 1_536_000 }),
+        6 => .Some(Layout { channels: 6, streams: 4, coupled: 2, bitrate: 256_000 }),
+        8 if high_quality => .Some(Layout { channels: 8, streams: 8, coupled: 0, bitrate: 2_048_000 }),
+        8 => .Some(Layout { channels: 8, streams: 5, coupled: 3, bitrate: 450_000 }),
+        _ => .None,
+    }
+}
+
+pub struct Packetizer {
+    /// Milliseconds of sound in each packet.
+    priv duration: u32
+    priv sequence: u16
+    priv timestamp: u32
+    /// The last few packets' contents, kept for their parity.
+    priv block: std.bytes.Bytes
+    priv tables: bloodsun.fec.Tables
+}
+
+pub fn Packetizer.new(duration: u32) -> Packetizer {
+    Packetizer {
+        duration,
+        sequence: 0,
+        timestamp: 0,
+        block: std.bytes.Bytes.new(),
+        tables: bloodsun.fec.Tables.new(),
+    }
+}
+
+/// The number that the next packet's encryption is based on.
+pub fn Packetizer.next(p: Packetizer) -> u16 { p.sequence }
+
+/// Wraps one packet's contents and hands it to `send`, with two parity packets after every
+/// fourth. The contents always have to be the same length.
+@overflow(wrap)
+pub fn Packetizer.packet(mut p: Packetizer, contents: [u8], send: [u8] -> ()) {
+    let size = contents.len()
+    let index = p.sequence.to_u64() % DATA
+    let out = std.bytes.Bytes.with_capacity(24 + size)
+    out.push_byte(0x80)
+    out.push_byte(97)
+    out.push_u16_be(p.sequence)
+    out.push_u32_be(p.timestamp)
+    out.push_u32_be(0)
+    out.push_bytes(contents)
+    send(out.view_of())
+
+    if index == 0 { p.block.clear() }
+    p.block.push_bytes(contents)
+    if index == DATA - 1 && p.block.len() == DATA * size {
+        p.block.resize((DATA + PARITY) * size, 0)
+        let end = p.block.len()
+        bloodsun.fec.encode(p.tables, bloodsun.fec.AUDIO_MATRIX, DATA, size, mut p.block.slice_mut(0, end))
+        for i in 0..PARITY {
+            out.clear()
+            out.push_byte(0x80)
+            out.push_byte(127)
+            out.push_u16_be(p.sequence + i.to_u16() + 1)
+            out.push_u32_be(0)
+            out.push_u32_be(0)
+            out.push_byte(i.to_u8())
+            out.push_byte(97)
+            out.push_u16_be(p.sequence - 3)
+            out.push_u32_be(p.timestamp - 3 * p.duration)
+            out.push_u32_be(0)
+            out.push_bytes(p.block.view_range((DATA + i) * size, (DATA + i + 1) * size))
+            send(out.view_of())
+        }
+    }
+    p.sequence += 1
+    p.timestamp += p.duration
+}
+
+test "every fourth packet brings two parity packets" {
+    let p = Packetizer.new(5)
+    let sizes: Vec<u64> = []
+    let kinds: Vec<u8> = []
+    for _ in 0..8 {
+        p.packet(b"0123456789abcdef") { packet =>
+            sizes.push(packet.len())
+            kinds.push(packet[1])
+        }
+    }
+    assert kinds == [97, 97, 97, 97, 127, 127, 97, 97, 97, 97, 127, 127]
+    assert sizes[0] == 28 && sizes[4] == 40
+}

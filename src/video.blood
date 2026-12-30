@@ -1,0 +1,170 @@
+/// Turns encoded frames into RTP packets with error correction.
+namespace bloodsun.video
+
+/// RTP, four reserved bytes, then NVIDIA's video header.
+priv const HEADER: u64 = 32
+priv const FRAME_HEADER: u64 = 8
+/// Parity for every hundred data packets.
+priv const PARITY_PERCENT: u64 = 20
+/// The packet header has two bits for the block number.
+priv const MAX_BLOCKS: u64 = 4
+/// The packet header has ten bits for the shard number.
+priv const MAX_BARE_PACKETS: u64 = 1023
+
+@derive(Copy)
+pub struct Frame {
+    data: [u8]
+    keyframe: bool
+    /// Tenths of a millisecond from capture to now.
+    latency: u16
+    /// 90 kHz.
+    timestamp: u32
+}
+
+/// How one frame is cut up.
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    packets: u64
+    blocks: u64
+    per_block: u64
+    percent: u64
+}
+
+pub struct Packetizer {
+    /// Bytes in every packet, before encryption.
+    pub size: u64
+    /// The packets of the block built last, one after another.
+    pub packets: std.bytes.Bytes
+    pub frame: u32
+    priv min_parity: u64
+    priv sequence: u32
+    priv tables: bloodsun.fec.Tables
+}
+
+priv fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// `packet_size` is what the client asked for, which leaves out the RTP header.
+pub fn Packetizer.new(packet_size: u64, min_parity: u64) -> Packetizer {
+    Packetizer {
+        size: packet_size + 16,
+        packets: std.bytes.Bytes.new(),
+        frame: 0,
+        min_parity,
+        sequence: 0,
+        tables: bloodsun.fec.Tables.new(),
+    }
+}
+
+/// `.None` when the frame is too big to send at all.
+pub fn Packetizer.plan(p: Packetizer, bytes: u64) -> Option<Plan> {
+    let packets = ceil_div(bytes + FRAME_HEADER, p.size - HEADER)
+    let limit = bloodsun.fec.MAX_SHARDS * 100 / (100 + PARITY_PERCENT)
+    let blocks = ceil_div(packets, limit)
+    if blocks <= MAX_BLOCKS {
+        return .Some(Plan { packets, blocks, per_block: ceil_div(packets, blocks), percent: PARITY_PERCENT })
+    }
+    // Too much for error correction, so send it bare.
+    let per_block = ceil_div(packets, MAX_BLOCKS)
+    if per_block > MAX_BARE_PACKETS { return .None }
+    .Some(Plan { packets, blocks: MAX_BLOCKS, per_block, percent: 0 })
+}
+
+/// Builds one block of the frame in `packets` and returns how many packets it has.
+@overflow(wrap)
+pub fn Packetizer.build(mut p: Packetizer, f: Frame, plan: Plan, block: u64) -> u64 {
+    let first = block * plan.per_block
+    let data = std.num.min(plan.packets - first, plan.per_block)
+    let parity: u64 = 0
+    let percent = plan.percent
+    if percent > 0 {
+        parity = ceil_div(data * percent, 100)
+        if parity < p.min_parity {
+            parity = std.num.min(p.min_parity, bloodsun.fec.MAX_SHARDS - data)
+            percent = 100 * parity / data
+        }
+    }
+    let total = data + parity
+    let room = p.size - HEADER
+    let position = ((block << 4) | ((plan.blocks - 1) << 6)).to_u8()
+    p.packets.clear()
+    p.packets.resize(total * p.size, 0)
+
+    for i in 0..data {
+        let at = i * p.size
+        p.packets.put_u32_le(at + 16, (p.sequence + i.to_u32()) << 8)
+        p.packets.put_u32_le(at + 20, p.frame)
+        let flags: u8 = 1
+        if i == 0 { flags |= 4 }
+        if i == data - 1 { flags |= 2 }
+        p.packets.set(at + 24, flags)
+        p.packets.set(at + 26, 0x10)
+        p.packets.set(at + 27, position)
+        if first + i == 0 {
+            let last = (f.data.len() + FRAME_HEADER) % room
+            p.packets.set(at + 32, 1)
+            p.packets.put_u16_le(at + 33, f.latency)
+            p.packets.set(at + 35, if f.keyframe { 2 } else { 1 })
+            p.packets.put_u16_le(at + 36, (if last == 0 { room } else { last }).to_u16())
+            p.packets.copy_from_slice(at + 40, f.data, 0, std.num.min(f.data.len(), room - FRAME_HEADER))
+        } else {
+            let from = (first + i) * room - FRAME_HEADER
+            p.packets.copy_from_slice(at + 32, f.data, from, std.num.min(f.data.len() - from, room))
+        }
+    }
+    if parity > 0 {
+        let matrix = bloodsun.fec.video_matrix(p.tables, data, parity)
+        bloodsun.fec.encode(p.tables, matrix, data, p.size, mut p.packets.slice_mut(0, total * p.size))
+    }
+    // These fields differ between packets that share parity, so they come last.
+    for i in 0..total {
+        let at = i * p.size
+        p.packets.set(at, 0x90)
+        p.packets.put_u16_be(at + 2, (p.sequence + i.to_u32()).to_u16())
+        p.packets.put_u32_be(at + 4, f.timestamp)
+        p.packets.put_u32_le(at + 20, p.frame)
+        p.packets.set(at + 27, position)
+        p.packets.put_u32_le(at + 28, ((i << 12) | (data << 22) | (percent << 4)).to_u32())
+    }
+    p.sequence += total.to_u32()
+    total
+}
+
+/// What a client would put back together from the data packets.
+priv fn reassemble(mut p: Packetizer, f: Frame) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let plan = p.plan(f.data.len()) ?? Plan { packets: 0, blocks: 0, per_block: 0, percent: 0 }
+    let last: u64 = 0
+    for block in 0..plan.blocks {
+        let _ = p.build(f, plan, block)
+        let data = std.num.min(plan.packets - block * plan.per_block, plan.per_block)
+        for i in 0..data {
+            let at = i * p.size
+            if block == 0 && i == 0 { last = p.packets.byte(at + 36).to_u64() | (p.packets.byte(at + 37).to_u64() << 8) }
+            let end = if block * plan.per_block + i == plan.packets - 1 { at + 32 + last } else { at + p.size }
+            out.push_bytes(p.packets.view_range(at + 32, end))
+        }
+    }
+    out.consume(FRAME_HEADER)
+    out.into_vec()
+}
+
+test "frames of every shape come back whole" {
+    // One packet, exactly full packets, one byte over, several blocks, and too big for parity.
+    for bytes in [1u64, 1368, 1369, 1376 * 3 - 8, 1376 * 212 - 8, 1376 * 212 - 7, 700_000, 2_000_000] {
+        let p = Packetizer.new(1392, 2)
+        let data = std.bytes.Bytes.with_capacity(bytes)
+        for i in 0..bytes { data.push_byte((i * 7 + i / 251).to_u8()) }
+        let f = Frame { data: data.view_of(), keyframe: true, latency: 0, timestamp: 0 }
+        assert reassemble(mut p, f) == data.view_of().to_vec()
+    }
+}
+
+test "small frames get the parity the client asked for" {
+    let p = Packetizer.new(1392, 2)
+    let data = std.bytes.Bytes.zeroed(3000)
+    let plan = p.plan(3000) ?? Plan { packets: 0, blocks: 0, per_block: 0, percent: 0 }
+    assert plan == Plan { packets: 3, blocks: 1, per_block: 3, percent: 20 }
+    assert p.build(Frame { data: data.view_of(), keyframe: false, latency: 0, timestamp: 0 }, plan, 0) == 5
+    // 66 percent of 3 rounds up to 2, which is how the client works it out.
+    assert p.packets.byte(28).to_u64() | (p.packets.byte(29).to_u64() << 8) == 66 << 4
+}

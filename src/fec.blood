@@ -1,0 +1,114 @@
+/// Reed-Solomon error correction over GF(256), as Moonlight decodes it: `parity` extra shards let
+/// the client rebuild that many lost ones.
+namespace bloodsun.fec
+
+/// The most shards one block can hold.
+pub const MAX_SHARDS: u64 = 255
+
+pub struct Tables {
+    /// Products of every coefficient with every low and high half-byte: 16 + 16 bytes for each.
+    priv nibbles: std.bytes.Bytes
+    priv inverses: std.bytes.Bytes
+}
+
+/// Multiplication in the field with polynomial `x^8 + x^4 + x^3 + x^2 + 1`.
+priv fn mul(a: u8, b: u8) -> u8 {
+    let x: u32 = a.to_u32()
+    let acc: u32 = 0
+    for bit in 0u32..8 {
+        if (b.to_u32() >> bit) & 1 == 1 { acc ^= x }
+        x <<= 1
+        if x & 256 != 0 { x ^= 285 }
+    }
+    acc.to_u8()
+}
+
+/// `a^254`, the inverse of every `a` but 0.
+priv fn inverse(a: u8) -> u8 {
+    let acc: u8 = 1
+    for _ in 0..254 { acc = mul(acc, a) }
+    acc
+}
+
+pub fn Tables.new() -> Tables {
+    let nibbles = std.bytes.Bytes.with_capacity(256 * 32)
+    for c in 0..256 {
+        for low in 0..16 { nibbles.push_byte(mul(c.to_u8(), low.to_u8())) }
+        for high in 0..16 { nibbles.push_byte(mul(c.to_u8(), (high * 16).to_u8())) }
+    }
+    let inverses = std.bytes.Bytes.with_capacity(256)
+    for a in 0..256 { inverses.push_byte(inverse(a.to_u8())) }
+    Tables { nibbles, inverses }
+}
+
+/// One row of coefficients per parity shard, one column per data shard.
+pub fn video_matrix(t: Tables, data: u64, parity: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data * parity)
+    for row in 0..parity {
+        for col in 0..data { out.push(t.inverses.byte((parity + col) ^ row)) }
+    }
+    out
+}
+
+/// Sound uses fixed coefficients for 4 data and 2 parity shards.
+pub const AUDIO_MATRIX: [u8; 8] = [0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c]
+
+/// Adds `c` times the `size` bytes at `from` to the `size` bytes at `to`.
+priv fn add_scaled(t: Tables, c: u8, mut shards: [u8], from: u64, to: u64, size: u64) {
+    let row = c.to_u64() * 32
+    let low: simd<u8, 16> = std.simd.u8x16.load(t.nibbles.view_of(), row)
+    let high: simd<u8, 16> = std.simd.u8x16.load(t.nibbles.view_of(), row + 16)
+    let mask: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+    let four: simd<u8, 16> = std.simd.u8x16.splat(4u8)
+    let i: u64 = 0
+    while i + 16 <= size {
+        let v: simd<u8, 16> = std.simd.u8x16.load(shards, from + i)
+        let product: simd<u8, 16> = std.simd.u8x16.swizzle(low, v & mask) ^ std.simd.u8x16.swizzle(high, v >> four)
+        let sum: simd<u8, 16> = std.simd.u8x16.load(shards, to + i) ^ product
+        std.simd.u8x16.store(sum, mut shards, to + i)
+        i += 16
+    }
+    while i < size {
+        let b = shards[from + i].to_u64()
+        shards[to + i] ^= t.nibbles.byte(row + (b & 15)) ^ t.nibbles.byte(row + 16 + (b >> 4))
+        i += 1
+    }
+}
+
+/// Fills in the parity shards. `shards` holds `data` shards of `size` bytes, then one zeroed parity
+/// shard for each row of `matrix`.
+pub fn encode(t: Tables, matrix: [u8], data: u64, size: u64, mut shards: [u8]) {
+    for row in 0..matrix.len() / data {
+        for col in 0..data {
+            add_scaled(t, matrix[row * data + col], mut shards, col * size, (data + row) * size, size)
+        }
+    }
+}
+
+test "the field matches known products" {
+    assert mul(0x80, 2) == 0x1d
+    assert mul(0x53, inverse(0x53)) == 1
+    assert inverse(1) == 1
+    assert inverse(2) == 0x8e
+}
+
+test "any lost data shard can be rebuilt from one parity shard" {
+    let t = Tables.new()
+    let size: u64 = 37
+    let matrix = video_matrix(t, 3, 2)
+    let shards = std.bytes.Bytes.zeroed(5 * size)
+    for i in 0..3 * size { shards.set(i, (i * 31 + 7).to_u8()) }
+    encode(t, matrix, 3, size, mut shards.slice_mut(0, 5 * size))
+    for row in 0..2 {
+        for lost in 0..3 {
+            let undo = inverse(matrix[row * 3 + lost])
+            for i in 0..size {
+                let sum = shards.byte((3 + row) * size + i)
+                for col in 0..3 {
+                    if col != lost { sum ^= mul(matrix[row * 3 + col], shards.byte(col * size + i)) }
+                }
+                assert mul(sum, undo) == shards.byte(lost * size + i)
+            }
+        }
+    }
+}

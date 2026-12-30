@@ -1,0 +1,98 @@
+/// The control connection: keyframe requests and input from the client. It also tells both sides
+/// when the session is over.
+namespace bloodsun.control
+
+priv const ENCRYPTED: u16 = 0x0001
+priv const INPUT: u16 = 0x0206
+priv const LOST_FRAMES: u16 = 0x0301
+priv const WANT_KEYFRAME: u16 = 0x0302
+priv const TERMINATE: u16 = 0x0109
+/// "The host ended the session", which isn't an error.
+priv const ENDED: u32 = 0x8003_0023
+
+/// The client on the other end.
+priv struct Client {
+    session: u64
+    peer: u64
+    key: Vec<u8>
+}
+
+/// Opens one message. `.None` when it isn't from the client.
+priv fn open(key: [u8], message: [u8]) -> Option<(u16, Vec<u8>)> needs { bloodsun.Crypto } {
+    let r = std.bytes.Reader.new(message)
+    if r.u16_le()? != ENCRYPTED { return .None }
+    let length = r.u16_le()?.to_u64()
+    if length < 4 || length > r.remaining() { return .None }
+    let sequence = r.u32_le()?
+    let sealed = r.take(length - 4)?
+    let plain = try {
+        bloodsun.crypto.open(key, bloodsun.crypto.nonce(sequence.to_u64(), 'C', 'C'), sealed)?
+    } catch { bloodsun.crypto.Refused {} => return .None }
+    let inner = std.bytes.Reader.new(plain)
+    let kind = inner.u16_le()?
+    let _ = inner.u16_le()?
+    .Some((kind, plain.view_of()[4..].to_vec()))
+}
+
+/// Tells the client that the session is over, and lets go of any keys it held. It's always the only
+/// message we send.
+priv fn say_goodbye(enet: u64, c: Client) needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Input } {
+    bloodsun.Input.release()
+    let plain = std.bytes.Bytes.new()
+    plain.push_u16_le(TERMINATE)
+    plain.push_u16_le(4)
+    plain.push_u32_be(ENDED)
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(ENCRYPTED)
+    out.push_u16_le(4 + 16 + plain.len().to_u16())
+    out.push_u32_le(0)
+    try {
+        bloodsun.crypto.seal(c.key, bloodsun.crypto.nonce(0, 'H', 'C'), plain, mut out)?
+        let _ = bloodsun.Link.enet_send(enet, c.peer, out)
+    } catch { bloodsun.crypto.Refused {} => () }
+}
+
+pub fn serve(h: bloodsun.Host, state: Mutex<bloodsun.State>, enet: u64)
+    needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Input, std.sys.Clock }
+{
+    let buffer = std.bytes.Bytes.zeroed(4096)
+    let client: Option<Client> = .None
+    while true {
+        if client is .Some(c) && !h.is_live(c.session) {
+            say_goodbye(enet, c)
+            client = .None
+        }
+        let length: u32 = 0
+        let peer: u64 = 0
+        let connect_data: u32 = 0
+        let event = bloodsun.Link.enet_wait(enet, 50, mut buffer.slice_mut(0, 4096), mut length, mut peer, mut connect_data)
+        if event == 1 {
+            let session: Option<bloodsun.Stream> = state.with { mut s => s.stream.clone() }
+            if session is .Some(s) && s.connect_data == connect_data && h.is_live(s.id) {
+                // The last client can still be here when a new one is quick to take over.
+                if client is .Some(c) { say_goodbye(enet, c) }
+                client = .Some(Client { session: s.id, peer, key: s.key.clone() })
+                h.heard.store(std.sys.Clock.now(), .Release)
+            } else {
+                bloodsun.Link.enet_drop(peer)
+            }
+        } else if event == 2 {
+            if client is .Some(c) && c.peer == peer {
+                h.end(c.session)
+                bloodsun.Input.release()
+                client = .None
+            }
+        } else if event == 3 {
+            if client is .Some(c) && c.peer == peer {
+                if open(c.key, buffer.view_range(0, length.to_u64())) is .Some(message) {
+                    h.heard.store(std.sys.Clock.now(), .Release)
+                    if message.0 == INPUT {
+                        if bloodsun.input.parse(message.1) is .Some(input) { bloodsun.input.perform(input) }
+                    } else if message.0 == WANT_KEYFRAME || message.0 == LOST_FRAMES {
+                        h.keyframe.store(c.session, .Release)
+                    }
+                }
+            }
+        }
+    }
+}

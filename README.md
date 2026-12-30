@@ -1,0 +1,83 @@
+# Blood Sun
+
+Stream your Mac's screen and sound to any device that runs [Moonlight](https://moonlight-stream.org), and use its mouse and keyboard from there. Blood Sun does the job of [Sunshine](https://github.com/LizardByte/Sunshine) and is written in [Blood](https://blood-lang.org).
+
+> **Early version.** It works, but it's new, and Blood itself is pre-alpha. Use it on a network you trust, and don't open its ports to the internet.
+
+## Install
+
+You need a Mac with Apple silicon, macOS 15 or later (tested on macOS 26), [Homebrew](https://brew.sh) and [Blood 0.0.27](https://blood-lang.org).
+
+```sh
+brew install openssl@4 opus
+git clone https://github.com/yassinsolim/bloodsun
+cd bloodsun
+blood build -o bloodsun
+```
+
+## Use
+
+1. Run `./bloodsun`.
+2. macOS asks whether your terminal may record the screen and control the computer. Allow both in System Settings, under Privacy & Security, then start `./bloodsun` again.
+3. Open Moonlight on the other device. Your Mac shows up by itself. Choose it, and Moonlight shows a PIN.
+4. In a second terminal, run `./bloodsun pin 1234 "Living room TV"` with that PIN and any name you like.
+5. Choose **Desktop** in Moonlight.
+
+`./bloodsun devices` lists the paired devices, and `./bloodsun forget NAME` removes one. Press Ctrl-C to stop.
+
+| Setting | What it does | Normally |
+|---|---|---|
+| `BLOODSUN_PORT` | The first port. The others are at fixed distances from it. | 47989 |
+| `BLOODSUN_NAME` | The name that Moonlight shows | the Mac's name |
+| `BLOODSUN_HOME` | The folder with the pairings and the private key | `~/.config/bloodsun` |
+
+These are environment variables. Sunshine uses the same ports, so quit it first or pick another port.
+
+## What works
+
+- HEVC and H.264 up to 4K, at up to 120 frames a second in our tests
+- Stereo sound. Clients set to 5.1 also work, but only the front speakers play. 7.1 is untested
+- Mouse, scrolling, keyboard and typed text
+- Encryption: always for input, and for video and sound when Moonlight asks for it
+- Repair of lost packets, tested with 5% loss
+
+## What's missing
+
+- Controllers, touch and pens
+- HDR and AV1
+- Windows and Linux
+- Muting the Mac while you stream: its speakers keep playing
+- Starting apps: there's only the desktop
+- More than one viewer: a new one replaces the last
+
+## How it compares
+
+Delay from drawing something on the screen to the encoded picture reaching the client, HEVC, median:
+
+| Stream | Blood Sun | Sunshine pre-release (2026.1230) | Sunshine stable (2026.914) |
+|---|---|---|---|
+| 1080p at 60 fps | 19.1 ms | 21.3 ms | 62.9 ms |
+| 1080p at 120 fps | 18.1 ms | 19.8 ms | 57.1 ms |
+| 4K at 60 fps | 23.9 ms | 25.8 ms | 61.7 ms |
+| 4K at 60 fps, heavy motion | 25.6 ms | 27.3 ms | 60.0 ms |
+
+Blood Sun used 6 to 9% of one CPU core and up to 47 MB of memory. The Sunshine pre-release used 9 to 13% and up to 93 MB.
+
+The host and the client ran on the same Mac (M5, macOS 26), so this leaves out the network, decoding and the client's screen. Blood Sun and the pre-release took turns for three rounds of 8 seconds per stream; the stable version had one round. The gap to the pre-release is about 2 ms, and single rounds varied by up to 3 ms, so treat those two as close. Both set up Apple's encoder the same way, which Sunshine's developers worked out first. Sunshine also does far more than Blood Sun.
+
+## How it works
+
+`src/` is the program: pairing, the handshake, packets, error correction and sessions, all in Blood. `native/` is a thin layer of C and Objective-C for what the system only offers there: ScreenCaptureKit, VideoToolbox, input events, OpenSSL, Opus and ENet.
+
+`blood test` runs the unit tests. The end-to-end test streams to a client without a window, built on Moonlight's own core library:
+
+```sh
+git clone --recursive https://github.com/moonlight-stream/moonlight-common-c /tmp/moonlight-common-c
+MOONLIGHT_COMMON=/tmp/moonlight-common-c tests/e2e/run.py
+```
+
+It checks pairing with a right and a wrong PIN, seven kinds of streams (one with 5% packet loss), a client that vanishes, one client taking over from another, and stopping in the middle of a stream. It needs [uv](https://docs.astral.sh/uv/), CMake and FFmpeg, and it shows a small clock in the corner of your screen while it runs.
+
+## Credits
+
+The protocol was worked out by the [Moonlight](https://github.com/moonlight-stream) and [Sunshine](https://github.com/LizardByte/Sunshine) developers. Blood Sun follows their source code closely, which is why it has the same license, [GPL-3.0](LICENSE). ENet, in `vendor/enet`, is [cgutman/enet](https://github.com/cgutman/enet) at `dc2b340` and is under the MIT license.

@@ -1,0 +1,232 @@
+/// The command line.
+namespace bloodsun
+
+priv const HELP: str = """
+    Blood Sun shares this computer's screen, sound, mouse and keyboard with Moonlight.
+
+      bloodsun                    start sharing
+      bloodsun pin 1234 [name]    let in the device that shows this PIN
+      bloodsun devices            list the paired devices
+      bloodsun forget NAME        remove a paired device
+
+    Settings, as environment variables:
+      BLOODSUN_PORT    the first port to use (47989)
+      BLOODSUN_NAME    the name to show in Moonlight (this computer's name)
+      BLOODSUN_HOME    where to keep the pairings (~/.config/bloodsun)
+
+    """
+
+/// Something the user has to fix.
+struct Problem { what: str }
+
+priv fn home() -> str needs { std.sys.Env } fails { Problem } {
+    if std.sys.Env.var("BLOODSUN_HOME") is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var("HOME") is .Some(dir) { return "$dir/.config/bloodsun" }
+    fail Problem { what: "HOME isn't set" }
+}
+
+/// The folder holds a private key, so only its owner may look inside.
+priv fn make_home(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (std.sys.Fs.exists(dir)?) { return }
+    if (try dir.rsplit_once("/")).ok() is .Some(p) {
+        if p.before.len() > 0 { std.sys.Fs.make_dir_all(p.before)? }
+    }
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let written = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+}
+
+/// The certificate and its key, made on the first run.
+priv fn identity(dir: str) -> (str, str)
+    needs { Crypto, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Problem }
+{
+    let cert_path = "$dir/cert.pem"
+    let key_path = "$dir/key.pem"
+    if !(std.sys.Fs.exists(key_path)?) {
+        let cert = std.bytes.Bytes.zeroed(8192)
+        let key = std.bytes.Bytes.zeroed(8192)
+        let cert_len: u32 = 0
+        let key_len: u32 = 0
+        if Crypto.make_identity(mut cert.slice_mut(0, 8192), mut cert_len, mut key.slice_mut(0, 8192), mut key_len) < 0 {
+            fail Problem { what: "Couldn't make a certificate" }
+        }
+        std.sys.Fs.write_atomic(cert_path, cert.view_range(0, cert_len.to_u64()))?
+        write_private(key_path, key.to_str_range(0, key_len.to_u64())?)?
+    }
+    (std.sys.Fs.read_text(cert_path)?, std.sys.Fs.read_text(key_path)?)
+}
+
+/// This computer's lasting id, taken from its certificate.
+priv fn uuid(cert: str) -> str needs { Crypto } fails { Problem } {
+    let f = try { crypto.fingerprint(cert)? } catch { crypto.Refused {} => fail Problem { what: "cert.pem is damaged" } }
+    "${f[0..8]}-${f[8..12]}-${f[12..16]}-${f[16..20]}-${f[20..32]}"
+}
+
+priv fn everywhere(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port }
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(
+        everywhere(port),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None },
+    )?
+}
+
+priv fn open_udp(port: u16) -> std.os.Fd needs { Link, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    let bound = try std.sys.Net.bind(fd, everywhere(port))
+    if bound is .Err(e) {
+        let kind = e.kind
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.IoError { kind, path: "UDP port $port" }
+    }
+    let raw = fd.borrow().raw_fd()
+    let _ = Link.fd_timeout(raw, 200)
+    let _ = Link.fd_send_buffer(raw, 1_048_576)
+    fd
+}
+
+priv fn share(dir: str)
+    needs {
+        Crypto,
+        Link,
+        Screen,
+        Input,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Signals,
+        std.sys.Stdio,
+        std.os.Libc,
+        std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, std.Malformed, Problem }
+{
+    let port: u16 = 47989
+    if std.sys.Env.var("BLOODSUN_PORT") is .Some(text) {
+        let n = (try std.text.parse_u64(text)).ok() ?? 0
+        if n < 1029 || n > 65000 { fail Problem { what: "BLOODSUN_PORT has to be from 1029 to 65000" } }
+        port = n.to_u16()
+    }
+    let name = std.sys.Env.var("BLOODSUN_NAME") ?? std.sys.Env.hostname()?.replace(".local", "")
+    make_home(dir)?
+    let (cert, key) = identity(dir)?
+    let context = Crypto.tls_new(cert, key)
+    if context == 0 { fail Problem { what: "The certificate in $dir doesn't work. Delete cert.pem and key.pem to make a new one." } }
+
+    let plain = listen(port)?
+    defer std.sys.Net.close_quiet(move plain)
+    let secure = listen(port - 5)?
+    defer std.sys.Net.close_quiet(move secure)
+    let handshake = listen(port + 21)?
+    defer std.sys.Net.close_quiet(move handshake)
+    let video = open_udp(port + 9)?
+    defer std.sys.Net.close_quiet(move video)
+    let audio = open_udp(port + 11)?
+    defer std.sys.Net.close_quiet(move audio)
+    let enet = Link.enet_open(port.to_u32() + 10)
+    if enet == 0 { fail Problem { what: "UDP port ${port + 10} is taken" } }
+
+    let h = Host {
+        name: name.clone(),
+        uuid: uuid(cert)?,
+        dir: dir.clone(),
+        cert,
+        key,
+        port,
+        live: Atomic.new(0),
+        heard: Atomic.new(0),
+        keyframe: Atomic.new(0),
+    }
+    let state = Mutex.new(State { pairing: .None, launch: .None, stream: .None, last_id: 0 })
+    defer drop_state(move state)
+    let starts: std.sync.Channel<Stream> = std.sync.Channel.new(8)
+    defer std.sync.Channel.release(move starts)
+
+    if Screen.allowed() == 0 { log("Allow Blood Sun in System Settings, Privacy & Security, Screen Recording. Then start it again.") }
+    if Input.allowed() == 0 { log("For the mouse and keyboard, also allow it under Accessibility.") }
+    let _ = Screen.announce(name, port.to_u32())
+    log("Blood Sun is sharing this computer as \"$name\". Open Moonlight on another device and choose it.")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    scope {
+        let work = fork {
+            let _ = all {
+                // A client that waits for its PIN keeps one of these busy.
+                http.serve(h, state, plain, 0),
+                http.serve(h, state, plain, 0),
+                http.serve(h, state, plain, 0),
+                http.serve(h, state, secure, context),
+                http.serve(h, state, secure, context),
+                http.serve(h, state, secure, context),
+                rtsp.serve(h, state, starts, handshake),
+                control.serve(h, state, enet),
+                stream.serve(h, starts, video, audio),
+            }
+        }
+        // Ctrl-C, or being told to quit.
+        let _ = try std.sys.Signals.wait(signals, .None)
+        // Ending the session makes the control thread let go of held keys and tell the client.
+        h.live.store(0, .Release)
+        std.sys.Clock.sleep(std.time.millis(300))
+        std.os.exit(0)
+        work.join_ok()
+    }
+}
+
+priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    try { std.sys.Signals.close(move w)? } catch { std.sys.IoError { kind: _, path: _ } => () }
+}
+
+priv fn drop_state(move state: Mutex<State>) { let _ = Mutex.into_inner(move state) }
+
+priv fn forget(dir: str, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let known = devices.list(dir)?
+    let before = known.len()
+    known.retain { d => d.name != name }
+    if known.len() == before { fail Problem { what: "No paired device is called \"$name\"" } }
+    devices.save(dir, known)?
+    std.sys.Stdio.write_out("Removed $name\n")?
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Signals,
+        std.sys.Stdio,
+    }
+{
+    try {
+        let args = std.os.args()
+        let command = args.get_cloned(0) ?? ""
+        let value = args.get_cloned(1) ?? ""
+        if command == "" {
+            provide { Crypto, Link, Screen, Input, std.os.Libc, std.tasks.PoolTasks } { share(home()?)? }
+        } else if command == "pin" {
+            if !pair.is_pin(value) { fail Problem { what: "The PIN is the four digits that Moonlight shows" } }
+            pair.give_pin(home()?, value, args.get_cloned(2) ?? "")?
+        } else if command == "devices" {
+            for d in devices.list(home()?)? { std.sys.Stdio.write_out("${d.name}\n")? }
+        } else if command == "forget" {
+            forget(home()?, value)?
+        } else {
+            std.sys.Stdio.write_out(HELP)?
+        }
+        0
+    } catch {
+        Problem { what } => { log(what); 1 },
+        std.sys.IoError { kind, path } => { log("$path: $kind"); 1 },
+        std.Malformed { at: _ } => { log("A file in the settings folder is damaged"); 1 },
+    }
+}

@@ -1,0 +1,235 @@
+/// The web requests Moonlight makes: what this computer is, pairing, and starting a stream. Only
+/// paired devices, which connect over TLS with their certificate, can do more than ask or pair.
+namespace bloodsun.http
+
+priv const MAX_REQUEST: u64 = 16384
+
+priv struct Request {
+    path: str
+    query: str
+}
+
+/// A query parameter, or an empty text.
+priv fn Request.param(r: Request, name: str) -> str {
+    try { std.url.query_param(r.query, name)? } catch { std.NotFound {} | std.Malformed { at: _ } => "" }
+}
+
+priv fn parse(head: str) -> Option<Request> {
+    let words = head.lines().get_cloned(0)?.split(" ")
+    if words.len() != 3 || words[0] != "GET" { return .None }
+    if (try words[1].split_once("?")).ok() is .Some(p) {
+        return .Some(Request { path: p.before.clone(), query: p.after.clone() })
+    }
+    .Some(Request { path: words[1].clone(), query: "" })
+}
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn field(name: str, value: str) -> str { "<$name>${escape(value)}</$name>\n" }
+
+priv fn page(status: u64, message: str, fields: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"$status\" status_message=\"${escape(message)}\">\n$fields</root>\n"
+}
+
+/// The one app there is.
+priv const DESKTOP: u64 = 1
+/// H.264 and HEVC.
+priv const CODECS: u64 = 257
+
+priv fn address(fd: i32, other_side: bool) -> str needs { bloodsun.Link } {
+    let out = std.bytes.Bytes.zeroed(64)
+    let n = bloodsun.Link.fd_ip(fd, if other_side { 1 } else { 0 }, mut out.slice_mut(0, 64))
+    if n <= 0 { return "0.0.0.0" }
+    std.text.from_utf8_lossy(out.view_range(0, n.to_u64()))
+}
+
+priv fn server_info(h: bloodsun.Host, fd: i32, paired: bool) -> str needs { bloodsun.Link } {
+    let busy = h.live.load(.Acquire) != 0
+    let fields = ""
+    fields.push(field("hostname", h.name))
+    // Moonlight reads the negative last number as "this is Sunshine", which turns on its protocol.
+    fields.push(field("appversion", "7.1.431.-1"))
+    fields.push(field("GfeVersion", "3.23.0.74"))
+    fields.push(field("uniqueid", h.uuid))
+    fields.push(field("HttpsPort", "${h.port - 5}"))
+    fields.push(field("ExternalPort", "${h.port}"))
+    fields.push(field("MaxLumaPixelsHEVC", "1869449984"))
+    fields.push(field("mac", "00:00:00:00:00:00"))
+    fields.push(field("LocalIP", address(fd, false)))
+    fields.push(field("ServerCodecModeSupport", "$CODECS"))
+    fields.push(field("PairStatus", if paired { "1" } else { "0" }))
+    fields.push(field("currentgame", if busy { "$DESKTOP" } else { "0" }))
+    fields.push(field("state", if busy { "SUNSHINE_SERVER_BUSY" } else { "SUNSHINE_SERVER_FREE" }))
+    page(200, "OK", fields)
+}
+
+priv fn pair(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, paired: bool) -> str
+    needs { bloodsun.Crypto, bloodsun.Link, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let client = r.param("uniqueid")
+    let phrase = r.param("phrase")
+    try {
+        let fields = ""
+        if phrase == "getservercert" {
+            let cert = bloodsun.pair.start(h, state, client, r.param("salt"), r.param("clientcert"), address(fd, true))?
+            fields = field("plaincert", cert)
+        } else if phrase == "pairchallenge" {
+            // The last step, over TLS with the certificate that was just paired.
+            if !paired { return page(200, "OK", field("paired", "0")) }
+        } else if r.param("clientchallenge").len() > 0 {
+            fields = field("challengeresponse", bloodsun.pair.challenge(h, state, client, r.param("clientchallenge"))?)
+        } else if r.param("serverchallengeresp").len() > 0 {
+            fields = field("pairingsecret", bloodsun.pair.answer(h, state, client, r.param("serverchallengeresp"))?)
+        } else {
+            bloodsun.pair.finish(h, state, client, r.param("clientpairingsecret"))?
+        }
+        page(200, "OK", "${field("paired", "1")}$fields")
+    } catch {
+        bloodsun.pair.Failed { why } => page(400, why, field("paired", "0")),
+    }
+}
+
+/// How long the client has to connect after it asked for a stream.
+priv const LAUNCH_WAIT: u64 = 15
+
+/// Launching and resuming are the same here: the desktop is always there. A new stream replaces
+/// the old one.
+priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, result: str) -> str
+    needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Clock, std.sys.Stdio }
+{
+    let refuse = "<$result>0</$result>\n"
+    // Older clients would send the rest of the handshake in the clear.
+    let version: u64 = (try std.text.parse_u64(r.param("corever"))).ok() ?? 0
+    if version == 0 {
+        return page(403, "This version of Moonlight is too old. Please update it.", refuse)
+    }
+    if bloodsun.Screen.allowed() == 0 {
+        bloodsun.log("Blood Sun can't record the screen. Allow it in System Settings, Privacy & Security, Screen Recording")
+        return page(503, "The computer has to allow screen recording first.", refuse)
+    }
+    try {
+        let key = std.text.from_hex(r.param("rikey"))?
+        if key.len() != 16 { return page(400, "Malformed key", refuse) }
+        let key_id = std.text.parse_i64(r.param("rikeyid"))?.to_u32()
+        let ping = std.text.to_hex(bloodsun.crypto.random(8)?)
+        let data = bloodsun.crypto.random(4)?
+        let reader = std.bytes.Reader.new(data)
+        let connect_data = reader.u32_le() ?? 0
+        let expires = std.sys.Clock.now() + LAUNCH_WAIT * bloodsun.SECOND
+        state.with { mut s =>
+            s.launch = .Some(bloodsun.Launch {
+                key: key.clone(),
+                key_id,
+                ping: ping.clone(),
+                connect_data,
+                replies: 0,
+                expires,
+            })
+        }
+    } catch {
+        std.Malformed { at: _ } | std.Overflow {} | bloodsun.crypto.Refused {} => return page(400, "Malformed request", refuse),
+    }
+    let url = "rtspenc://${address(fd, false)}:${h.port + 21}"
+    page(200, "OK", "${field("sessionUrl0", url)}${field(result, "1")}")
+}
+
+/// The page for a request, or `.None` when there isn't one.
+priv fn route(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, secure: bool, paired: bool) -> Option<str>
+    needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    if r.path == "/pair" { return .Some(pair(h, state, r, fd, paired)) }
+    if secure && !paired {
+        return .Some(page(401, "The client is not authorized. Certificate verification failed.", ""))
+    }
+    if r.path == "/serverinfo" { return .Some(server_info(h, fd, paired)) }
+    if !secure { return .None }
+    if r.path == "/applist" {
+        let app = "${field("IsHdrSupported", "0")}${field("AppTitle", "Desktop")}${field("ID", "$DESKTOP")}"
+        return .Some(page(200, "OK", "<App>\n$app</App>\n"))
+    }
+    if r.path == "/launch" { return .Some(launch(h, state, r, fd, "gamesession")) }
+    if r.path == "/resume" { return .Some(launch(h, state, r, fd, "resume")) }
+    if r.path == "/cancel" {
+        h.live.store(0, .Release)
+        return .Some(page(200, "OK", field("cancel", "1")))
+    }
+    .None
+}
+
+/// Reads up to the end of the request's headers. `tls` is 0 for a plain connection.
+priv fn read_head(fd: std.os.Fd, tls: u64) -> Option<str> needs { bloodsun.Crypto, std.sys.Net } {
+    let data = std.bytes.Bytes.with_capacity(4096)
+    while data.len() < MAX_REQUEST {
+        let at = data.len()
+        if tls != 0 {
+            data.resize(at + 4096, 0)
+            let n = bloodsun.Crypto.tls_read(tls, mut data.slice_mut(at, at + 4096))
+            if n <= 0 { return .None }
+            data.truncate(at + n.to_u64())
+        } else {
+            let n = try { std.sys.Net.recv_upto(fd, mut data, 4096)? } catch {
+                std.sys.IoError { kind: _, path: _ } => return .None,
+            }
+            if n == 0 { return .None }
+        }
+        if data.view_of().find(0, data.len(), b"\r\n\r\n") < data.len() {
+            return .Some(std.text.from_utf8_lossy(data.view_of()))
+        }
+    }
+    .None
+}
+
+priv fn answer(h: bloodsun.Host, state: Mutex<bloodsun.State>, fd: std.os.Fd, tls: u64, fingerprint: str)
+    needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let .Some(head) = read_head(fd, tls) else { return }
+    let .Some(request) = parse(head) else { return }
+    let paired = bloodsun.devices.knows(h.dir, fingerprint)
+    let found = route(h, state, request, fd.borrow().raw_fd(), tls != 0, paired)
+    let (status, body) = match move found {
+        .Some(body) => ("200 OK", body),
+        .None => ("404 Not Found", page(404, "Not found", "")),
+    }
+    let text = "HTTP/1.1 $status\r\nContent-Type: application/xml\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    if tls != 0 {
+        let _ = bloodsun.Crypto.tls_write(tls, text)
+    } else {
+        try { std.sys.Net.send(fd, text)? } catch { std.sys.IoError { kind: _, path: _ } => () }
+    }
+}
+
+/// Answers one connection at a time. `context` is the TLS context, or 0 for plain HTTP.
+pub fn serve(h: bloodsun.Host, state: Mutex<bloodsun.State>, listener: std.os.Fd, context: u64)
+    needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    while true {
+        try {
+            let fd = std.sys.Net.accept(listener)?
+            let raw = fd.borrow().raw_fd()
+            let _ = bloodsun.Link.fd_timeout(raw, 5000)
+            if context == 0 {
+                answer(h, state, fd, 0, "")
+            } else {
+                let digest: [u8; 32] = [0; 32]
+                let has_peer: u32 = 0
+                let tls = bloodsun.Crypto.tls_accept(context, raw, mut digest, mut has_peer)
+                if tls != 0 {
+                    let fingerprint = if has_peer == 1 { std.text.to_hex(digest[..].to_vec()) } else { "" }
+                    answer(h, state, fd, tls, fingerprint)
+                    bloodsun.Crypto.tls_close(tls)
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => std.sys.Clock.sleep(std.time.millis(100)),
+        }
+    }
+}
+
+test "requests" {
+    let .Some(r) = parse("GET /pair?uniqueid=01&phrase=getservercert HTTP/1.1\r\nHost: x\r\n\r\n") else { fail std.NotFound {} }
+    assert r.path == "/pair" && r.param("phrase") == "getservercert" && r.param("salt") == ""
+    assert parse("POST / HTTP/1.1\r\n\r\n") is .None
+}

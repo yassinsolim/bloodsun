@@ -1,0 +1,185 @@
+/// What the client's mouse and keyboard messages mean.
+namespace bloodsun.input
+
+@derive(Eq, Show)
+pub enum Event {
+    Move { dx: i32, dy: i32 }
+    /// A position in a picture of `width` by `height`.
+    Place { x: i32, y: i32, width: i32, height: i32 }
+    Button { button: i32, down: bool }
+    /// 120 is one notch.
+    Scroll { vertical: i32, horizontal: i32 }
+    /// A Windows virtual key code.
+    Key { code: u32, down: bool }
+    Text { text: str }
+}
+
+/// Reads one message: its size and its kind, then a body that depends on the kind. Controllers,
+/// touch and pens aren't supported yet, so those give `.None`.
+pub fn parse(message: [u8]) -> Option<Event> {
+    let r = std.bytes.Reader.new(message)
+    let size = r.u32_be()?.to_u64()
+    let kind = r.u32_le()?
+    match kind {
+        0x07 => .Some(.Move { dx: r.i16_be()?.to_i32(), dy: r.i16_be()?.to_i32() }),
+        0x05 => {
+            let x = r.i16_be()?.to_i32()
+            let y = r.i16_be()?.to_i32()
+            let _ = r.u16_be()?
+            .Some(.Place { x, y, width: r.i16_be()?.to_i32(), height: r.i16_be()?.to_i32() })
+        },
+        0x08 => .Some(.Button { button: r.u8()?.to_i32(), down: true }),
+        0x09 => .Some(.Button { button: r.u8()?.to_i32(), down: false }),
+        0x0a => .Some(.Scroll { vertical: r.i16_be()?.to_i32(), horizontal: 0 }),
+        0x5500_0001 => .Some(.Scroll { vertical: 0, horizontal: r.i16_be()?.to_i32() }),
+        0x03 | 0x04 => {
+            let _ = r.u8()?
+            // The high byte marks keys that Moonlight already normalized to the US layout.
+            .Some(.Key { code: r.u16_le()?.to_u32() & 0xff, down: kind == 0x03 })
+        },
+        0x17 => {
+            if size < 4 { return .None }
+            let bytes = r.take(size - 4)?
+            .Some(.Text(std.text.from_utf8_lossy(bytes)))
+        },
+        _ => .None,
+    }
+}
+
+/// The Mac key for a Windows virtual key code.
+pub fn mac_key(code: u32) -> Option<i32> {
+    match code {
+        0x41 => .Some(0x00),
+        0x53 => .Some(0x01),
+        0x44 => .Some(0x02),
+        0x46 => .Some(0x03),
+        0x48 => .Some(0x04),
+        0x47 => .Some(0x05),
+        0x5a => .Some(0x06),
+        0x58 => .Some(0x07),
+        0x43 => .Some(0x08),
+        0x56 => .Some(0x09),
+        0x42 => .Some(0x0b),
+        0x51 => .Some(0x0c),
+        0x57 => .Some(0x0d),
+        0x45 => .Some(0x0e),
+        0x52 => .Some(0x0f),
+        0x59 => .Some(0x10),
+        0x54 => .Some(0x11),
+        0x31 => .Some(0x12),
+        0x32 => .Some(0x13),
+        0x33 => .Some(0x14),
+        0x34 => .Some(0x15),
+        0x36 => .Some(0x16),
+        0x35 => .Some(0x17),
+        0x39 => .Some(0x19),
+        0x37 => .Some(0x1a),
+        0x38 => .Some(0x1c),
+        0x30 => .Some(0x1d),
+        0x4f => .Some(0x1f),
+        0x55 => .Some(0x20),
+        0x49 => .Some(0x22),
+        0x50 => .Some(0x23),
+        0x4c => .Some(0x25),
+        0x4a => .Some(0x26),
+        0x4b => .Some(0x28),
+        0x4e => .Some(0x2d),
+        0x4d => .Some(0x2e),
+        // Punctuation, by its place on a US keyboard.
+        0xba => .Some(0x29),
+        0xbb => .Some(0x18),
+        0xbc => .Some(0x2b),
+        0xbd => .Some(0x1b),
+        0xbe => .Some(0x2f),
+        0xbf => .Some(0x2c),
+        0xc0 => .Some(0x32),
+        0xdb => .Some(0x21),
+        0xdc => .Some(0x2a),
+        0xdd => .Some(0x1e),
+        0xde => .Some(0x27),
+        0xe2 => .Some(0x0a),
+        // Editing and movement.
+        0x08 => .Some(0x33),
+        0x09 => .Some(0x30),
+        0x0d => .Some(0x24),
+        0x1b => .Some(0x35),
+        0x20 => .Some(0x31),
+        0x21 => .Some(0x74),
+        0x22 => .Some(0x79),
+        0x23 => .Some(0x77),
+        0x24 => .Some(0x73),
+        0x25 => .Some(0x7b),
+        0x26 => .Some(0x7e),
+        0x27 => .Some(0x7c),
+        0x28 => .Some(0x7d),
+        0x2d => .Some(0x72),
+        0x2e => .Some(0x75),
+        // Modifiers. Alt is Option, and the Windows key is Command.
+        0x10 | 0xa0 => .Some(0x38),
+        0xa1 => .Some(0x3c),
+        0x11 | 0xa2 => .Some(0x3b),
+        0xa3 => .Some(0x3e),
+        0x12 | 0xa4 => .Some(0x3a),
+        0xa5 => .Some(0x3d),
+        0x5b => .Some(0x37),
+        0x5c => .Some(0x36),
+        0x14 => .Some(0x39),
+        // The number pad.
+        0x60 => .Some(0x52),
+        0x61 => .Some(0x53),
+        0x62 => .Some(0x54),
+        0x63 => .Some(0x55),
+        0x64 => .Some(0x56),
+        0x65 => .Some(0x57),
+        0x66 => .Some(0x58),
+        0x67 => .Some(0x59),
+        0x68 => .Some(0x5b),
+        0x69 => .Some(0x5c),
+        0x6a => .Some(0x43),
+        0x6b => .Some(0x45),
+        0x6d => .Some(0x4e),
+        0x6e => .Some(0x41),
+        0x6f => .Some(0x4b),
+        0x90 => .Some(0x47),
+        0x70 => .Some(0x7a),
+        0x71 => .Some(0x78),
+        0x72 => .Some(0x63),
+        0x73 => .Some(0x76),
+        0x74 => .Some(0x60),
+        0x75 => .Some(0x61),
+        0x76 => .Some(0x62),
+        0x77 => .Some(0x64),
+        0x78 => .Some(0x65),
+        0x79 => .Some(0x6d),
+        0x7a => .Some(0x67),
+        0x7b => .Some(0x6f),
+        0x7c => .Some(0x69),
+        0x7d => .Some(0x6b),
+        0x7e => .Some(0x71),
+        _ => .None,
+    }
+}
+
+/// Does what the event says on this computer.
+pub fn perform(event: Event) needs { bloodsun.Input } {
+    match event {
+        .Move { dx, dy } => bloodsun.Input.move_by(dx, dy),
+        .Place { x, y, width, height } => bloodsun.Input.place(x, y, width, height),
+        .Button { button, down } => bloodsun.Input.button(button, if down { 1 } else { 0 }),
+        .Scroll { vertical, horizontal } => bloodsun.Input.scroll(vertical, horizontal),
+        .Key { code, down } => {
+            if mac_key(code) is .Some(key) { bloodsun.Input.key(key, if down { 1 } else { 0 }) }
+        },
+        .Text(text) => bloodsun.Input.text(text),
+    }
+}
+
+test "messages from Moonlight" {
+    assert parse(b"\x00\x00\x00\x08\x07\x00\x00\x00\xff\xfe\x00\x03") == Option.Some(Event.Move { dx: -2, dy: 3 })
+    assert parse(b"\x00\x00\x00\x0a\x03\x00\x00\x00\x00\x41\x80\x00\x00\x00") == Option.Some(Event.Key { code: 0x41, down: true })
+    assert parse(b"\x00\x00\x00\x05\x09\x00\x00\x00\x03") == Option.Some(Event.Button { button: 3, down: false })
+    assert parse(b"\x00\x00\x00\x06\x17\x00\x00\x00\xc3\xa9") == Option.Some(Event.Text("é"))
+    // Cut short, or claiming more text than it carries.
+    assert parse(b"\x00\x00\x00\x08\x07\x00\x00\x00\xff") == Option<Event>.None
+    assert parse(b"\x00\x00\x00\x20\x17\x00\x00\x00\x41") == Option<Event>.None
+}

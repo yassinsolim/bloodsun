@@ -1,0 +1,203 @@
+/// Runs a session: captures the screen and sound, and sends both to the client.
+namespace bloodsun.stream
+
+/// The largest encoded frame.
+priv const MAX_FRAME: u64 = 8_000_000
+/// A client that says nothing for this long is gone.
+priv const SILENCE: u64 = 10
+
+/// Waits for the client's first packet on `socket`, which shows where to send. The packet has to
+/// repeat the text from the handshake.
+priv fn wait_for_client(h: bloodsun.Host, s: bloodsun.Stream, socket: std.os.Fd) -> Option<std.sys.SocketAddr>
+    needs { std.sys.Net }
+{
+    let data = std.bytes.Bytes.with_capacity(2048)
+    while h.is_live(s.id) {
+        data.clear()
+        let from = try { std.sys.Net.recv_from(socket, mut data, 2048)? } catch {
+            std.sys.IoError { kind: _, path: _ } => continue,
+        }
+        if from.len >= 16 && data.view_range(0, 16) == std.bytes.of_str(s.ping) { return .Some(from.addr) }
+    }
+    .None
+}
+
+priv fn send_to(socket: std.os.Fd, to: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net } {
+    // A packet that can't go out now is lost like any other, and the client copes with that.
+    try { let _ = std.sys.Net.send_to(socket, to, packet)? } catch { std.sys.IoError { kind: _, path: _ } => () }
+}
+
+priv fn send_video(h: bloodsun.Host, s: bloodsun.Stream, capture: u64, socket: std.os.Fd)
+    needs { bloodsun.Crypto, bloodsun.Screen, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+{
+    let .Some(client) = wait_for_client(h, s, socket) else { return }
+    let p = bloodsun.video.Packetizer.new(s.settings.packet_size, s.settings.min_parity)
+    let buffer = std.bytes.Bytes.zeroed(MAX_FRAME)
+    let sealed = std.bytes.Bytes.with_capacity(p.size + 32)
+    let start = bloodsun.Screen.clock_ns()
+    let sent_nonces: u64 = 0
+    // Send in bursts of up to 64 KB, at no more than 800 Mbit/s, so that small buffers on the way
+    // don't overflow.
+    let burst = std.num.min(64, 65536 / p.size)
+    let packet_ns = p.size * 10
+    while h.is_live(s.id) {
+        if h.keyframe.load(.Acquire) == s.id {
+            h.keyframe.store(0, .Release)
+            bloodsun.Screen.keyframe(capture)
+        }
+        let length: u32 = 0
+        let flags: u32 = 0
+        let captured: u64 = 0
+        let got = bloodsun.Screen.frame(capture, 10, mut buffer.slice_mut(0, MAX_FRAME), mut length, mut flags, mut captured)
+        if got == -1 {
+            bloodsun.log("Screen capture stopped")
+            h.end(s.id)
+            return
+        }
+        if got != 1 { continue }
+        let .Some(plan) = p.plan(length.to_u64()) else {
+            bloodsun.Screen.keyframe(capture)
+            continue
+        }
+        p.frame += 1
+        let now = bloodsun.Screen.clock_ns()
+        let age = if now > captured { now - captured } else { 0 }
+        let f = bloodsun.video.Frame {
+            data: buffer.view_range(0, length.to_u64()),
+            keyframe: flags & 1 == 1,
+            latency: std.num.min(age / 100_000, 65535).to_u16(),
+            timestamp: (if captured > start { (captured - start) * 9 / 100_000 } else { 0 }).to_u32(),
+        }
+        let begun = std.sys.Clock.now()
+        let sent: u64 = 0
+        for block in 0..plan.blocks {
+            let count = p.build(f, plan, block)
+            for i in 0..count {
+                if sent > 0 && sent % burst == 0 {
+                    let due = begun + sent * packet_ns
+                    let time = std.sys.Clock.now()
+                    if time < due { std.sys.Clock.sleep(std.time.nanos(due - time)) }
+                }
+                let packet = p.packets.view_range(i * p.size, (i + 1) * p.size)
+                if s.settings.encrypt_video {
+                    let iv = bloodsun.crypto.nonce(sent_nonces, 0, 'V')
+                    sent_nonces += 1
+                    sealed.clear()
+                    sealed.push_bytes(iv)
+                    sealed.push_u32_le(p.frame)
+                    try { bloodsun.crypto.seal(s.key, iv, packet, mut sealed)? } catch {
+                        bloodsun.crypto.Refused {} => return,
+                    }
+                    send_to(socket, client, sealed)
+                } else {
+                    send_to(socket, client, packet)
+                }
+                sent += 1
+            }
+        }
+    }
+}
+
+priv fn send_audio(h: bloodsun.Host, s: bloodsun.Stream, capture: u64, socket: std.os.Fd)
+    needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Net, std.sys.Stdio }
+{
+    let .Some(client) = wait_for_client(h, s, socket) else { return }
+    let .Some(layout) = bloodsun.audio.Layout.of(s.settings.channels, s.settings.high_quality) else { return }
+    let encoder = bloodsun.Link.opus_new(layout.channels, layout.streams, layout.coupled, bloodsun.audio.MAPPING, layout.bitrate)
+    if encoder == 0 {
+        bloodsun.log("Sound is off: Opus didn't start")
+        return
+    }
+    let p = bloodsun.audio.Packetizer.new(s.settings.packet_ms)
+    let frames = s.settings.packet_ms.to_u64() * 48
+    let channels = s.settings.channels
+    let stereo: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let pcm: Vec<f32> = Vec.filled(frames * channels, 0.0)
+    let encoded = std.bytes.Bytes.zeroed(bloodsun.audio.MAX_PACKET)
+    let sealed = std.bytes.Bytes.zeroed(bloodsun.audio.MAX_PACKET + 16)
+    while h.is_live(s.id) {
+        let got = bloodsun.Screen.audio(capture, 100, mut stereo.view_of_mut())
+        if got == -1 { break }
+        // With no sound to capture, send silence, so that the client knows we're still here.
+        for i in 0..frames {
+            pcm[i * channels] = if got == 1 { stereo[i * 2] } else { 0.0 }
+            pcm[i * channels + 1] = if got == 1 { stereo[i * 2 + 1] } else { 0.0 }
+        }
+        let n = bloodsun.Link.opus_encode(encoder, pcm, frames.to_u32(), mut encoded.slice_mut(0, bloodsun.audio.MAX_PACKET))
+        if n <= 0 { continue }
+        let contents = encoded.view_range(0, n.to_u64())
+        if s.settings.encrypt_audio {
+            let iv = std.bytes.Bytes.new()
+            iv.push_u32_be(std.u32.wrapping_add(s.key_id, p.next().to_u32()))
+            iv.resize(16, 0)
+            let size = bloodsun.Crypto.aes_cbc_seal(s.key, iv, contents, mut sealed.slice_mut(0, bloodsun.audio.MAX_PACKET + 16))
+            if size <= 0 { break }
+            p.packet(sealed.view_range(0, size.to_u64())) { packet => send_to(socket, client, packet) }
+        } else {
+            p.packet(contents) { packet => send_to(socket, client, packet) }
+        }
+    }
+    bloodsun.Link.opus_free(encoder)
+}
+
+priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.os.Fd)
+    needs {
+        bloodsun.Crypto,
+        bloodsun.Link,
+        bloodsun.Screen,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+{
+    let c = s.settings
+    let codec = if c.hevc { "HEVC" } else { "H.264" }
+    let err: i32 = 0
+    bloodsun.Screen.keep_awake(1)
+    let capture = bloodsun.Screen.start(c.width, c.height, c.fps, c.kbps, if c.hevc { 1 } else { 0 }, c.csc, mut err)
+    if capture == 0 {
+        bloodsun.log("Couldn't capture the screen (error $err)")
+        bloodsun.Screen.keep_awake(0)
+        return
+    }
+    bloodsun.log("Streaming ${c.width}x${c.height} at ${c.fps} fps, $codec, ${c.kbps / 1000} Mbit/s")
+    scope {
+        let pictures = fork { send_video(h, s, capture, video) }
+        let sound = fork { send_audio(h, s, capture, audio) }
+        while h.is_live(s.id) {
+            std.sys.Clock.sleep(std.time.millis(50))
+            if std.sys.Clock.now() > h.heard.load(.Acquire) + SILENCE * bloodsun.SECOND {
+                bloodsun.log("Lost the connection to the client")
+                h.end(s.id)
+            }
+        }
+        bloodsun.Screen.stop(capture)
+        pictures.join_ok()
+        sound.join_ok()
+    }
+    bloodsun.Screen.free(capture)
+    bloodsun.Screen.keep_awake(0)
+    bloodsun.log("The stream ended")
+}
+
+/// Runs sessions one after another.
+pub fn serve(h: bloodsun.Host, starts: std.sync.Channel<bloodsun.Stream>, video: std.os.Fd, audio: std.os.Fd)
+    needs {
+        bloodsun.Crypto,
+        bloodsun.Link,
+        bloodsun.Screen,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+{
+    while true {
+        let s = try { starts.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if h.is_live(s.id) {
+            run(h, s, video, audio)
+            h.end(s.id)
+        }
+    }
+}

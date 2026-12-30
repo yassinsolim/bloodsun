@@ -1,0 +1,222 @@
+/// Pairing: both sides prove that they know the PIN shown on the client, and that they own their
+/// certificates.
+namespace bloodsun.pair
+
+/// What the client has to send next.
+@derive(Copy, Eq)
+pub enum Step {
+    Pin
+    Challenge
+    Answer
+    Secret
+}
+
+pub struct Pairing {
+    id: u64
+    /// What the client calls itself. Every Moonlight uses the same value.
+    client: str
+    cert: str
+    address: str
+    name: str = ""
+    step: Step = .Pin
+    expires: u64
+    key: Vec<u8> = []
+    secret: Vec<u8> = []
+    challenge: Vec<u8> = []
+    client_hash: Vec<u8> = []
+}
+
+priv const PIN_WAIT: u64 = 120
+priv const STEP_WAIT: u64 = 15
+
+/// Why pairing stopped, for the client.
+pub struct Failed { why: str }
+
+priv fn pin_path(dir: str) -> str { "$dir/pin" }
+
+/// A PIN is four digits.
+pub fn is_pin(text: str) -> bool {
+    if text.len() != 4 { return false }
+    for i in 0..4 {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// Hands a PIN to the running server. The name is optional.
+pub fn give_pin(dir: str, pin: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(pin_path(dir), "$pin $name")?
+}
+
+priv fn take_pin(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(pin_path(dir))? } catch {
+        std.sys.IoError { kind: _, path: _ } | std.Malformed { at: _ } => return .None,
+    }
+    drop_pin(dir)
+    let pair = try { text.split_once(" ")? } catch { std.NotFound {} => return .None }
+    if !is_pin(pair.before) { return .None }
+    .Some((pair.before.clone(), pair.after.trim()))
+}
+
+priv fn drop_pin(dir: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(pin_path(dir))? } catch { std.sys.IoError { kind: _, path: _ } => () }
+}
+
+/// The first request. It waits until someone types in the PIN, then gives the client our
+/// certificate.
+pub fn start(h: bloodsun.Host, state: Mutex<bloodsun.State>, client: str, salt: str, cert: str, address: str) -> str
+    needs { bloodsun.Crypto, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { Failed }
+{
+    let (salt_bytes, cert_text) = try {
+        (std.text.from_hex(salt)?, std.text.from_utf8(std.text.from_hex(cert)?)?)
+    } catch { std.Malformed { at: _ } => fail Failed { why: "Malformed pairing request" } }
+    if salt_bytes.len() != 16 { fail Failed { why: "The salt has the wrong length" } }
+    try { let _ = bloodsun.crypto.fingerprint(cert_text)? } catch {
+        bloodsun.crypto.Refused {} => fail Failed { why: "Invalid client certificate" },
+    }
+
+    // While one device waits for its PIN, another can't take its place: the PIN would then go to
+    // the wrong device.
+    let now = std.sys.Clock.now()
+    let id = state.with { mut s =>
+        let busy = if s.pairing is .Some(p) { p.expires > now && p.cert != cert_text } else { false }
+        if busy {
+            0
+        } else {
+            s.last_id += 1
+            s.pairing = .Some(Pairing {
+                id: s.last_id,
+                client: client.clone(),
+                cert: cert_text.clone(),
+                address: address.clone(),
+                expires: now + PIN_WAIT * bloodsun.SECOND,
+            })
+            s.last_id
+        }
+    }
+    if id == 0 { fail Failed { why: "Another device is pairing" } }
+
+    drop_pin(h.dir)
+    bloodsun.log("$address wants to pair. Type the PIN it shows: bloodsun pin 1234")
+    while std.sys.Clock.now() < now + PIN_WAIT * bloodsun.SECOND {
+        let current = state.with { mut s => if s.pairing is .Some(p) { p.id == id } else { false } }
+        if !current { fail Failed { why: "Replaced by a newer request" } }
+        if take_pin(h.dir) is .Some(typed) {
+            let mixed = salt_bytes.clone()
+            mixed.push_bytes(typed.0)
+            let hash = try { bloodsun.crypto.sha256(mixed)? } catch {
+                bloodsun.crypto.Refused {} => fail Failed { why: "Internal error" },
+            }
+            let name = if typed.1.len() > 0 { typed.1.clone() } else { address.clone() }
+            let until = std.sys.Clock.now() + STEP_WAIT * bloodsun.SECOND
+            state.with { mut s =>
+                if s.pairing is .Some(p) {
+                    s.pairing = .Some(Pairing {
+                        key: hash.view_of()[..16].to_vec(),
+                        name: name.clone(),
+                        step: .Challenge,
+                        expires: until,
+                        ..p.clone()
+                    })
+                }
+            }
+            return std.text.to_hex(std.bytes.of_str(h.cert))
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    state.with { mut s => s.pairing = .None }
+    fail Failed { why: "Nobody typed the PIN in time" }
+}
+
+/// Takes the current pairing out of the state if it expects `step`. A step can't be repeated: the
+/// pairing only goes back when that step worked.
+priv fn take(state: Mutex<bloodsun.State>, client: str, step: Step) -> Pairing needs { std.sys.Clock } fails { Failed } {
+    let now = std.sys.Clock.now()
+    let found: Option<Pairing> = state.with { mut s =>
+        let p = s.pairing.clone()
+        if p is .Some(q) && q.step == .Pin { return .None }
+        s.pairing = .None
+        p
+    }
+    let .Some(p) = found else { fail Failed { why: "Not pairing" } }
+    if p.client != client || p.step != step || p.expires < now { fail Failed { why: "Unexpected pairing request" } }
+    p
+}
+
+priv fn put_back(state: Mutex<bloodsun.State>, p: Pairing) {
+    state.with { mut s =>
+        if s.pairing is .None { s.pairing = .Some(p.clone()) }
+    }
+}
+
+/// The client's challenge. The answer proves that we know the PIN.
+pub fn challenge(h: bloodsun.Host, state: Mutex<bloodsun.State>, client: str, data: str) -> str needs { bloodsun.Crypto, std.sys.Clock } fails { Failed } {
+    let p = take(state, client, .Challenge)?
+    try {
+        let mixed = bloodsun.crypto.ecb(false, p.key, std.text.from_hex(data)?)?
+        p.secret = bloodsun.crypto.random(16)?
+        p.challenge = bloodsun.crypto.random(16)?
+        mixed.push_bytes(bloodsun.crypto.cert_signature(h.cert)?)
+        mixed.push_bytes(p.secret)
+        let plain = bloodsun.crypto.sha256(mixed)?
+        plain.push_bytes(p.challenge)
+        let sealed = bloodsun.crypto.ecb(true, p.key, plain)?
+        p.step = .Answer
+        put_back(state, p)
+        std.text.to_hex(sealed)
+    } catch {
+        bloodsun.crypto.Refused {} | std.Malformed { at: _ } => fail Failed { why: "Malformed challenge" },
+    }
+}
+
+/// The client's answer to our challenge. We can only check it once we have the client's secret, so
+/// keep it, and send our own secret, signed.
+pub fn answer(h: bloodsun.Host, state: Mutex<bloodsun.State>, client: str, data: str) -> str needs { bloodsun.Crypto, std.sys.Clock } fails { Failed } {
+    let p = take(state, client, .Answer)?
+    try {
+        p.client_hash = bloodsun.crypto.ecb(false, p.key, std.text.from_hex(data)?)?
+        let out = p.secret.clone()
+        out.push_bytes(bloodsun.crypto.sign(h.key, p.secret)?)
+        p.step = .Secret
+        put_back(state, p)
+        std.text.to_hex(out)
+    } catch {
+        bloodsun.crypto.Refused {} | std.Malformed { at: _ } => fail Failed { why: "Malformed answer" },
+    }
+}
+
+/// The client's secret. If it matches the earlier answer the client knew the PIN, and if the
+/// signature is good it owns its certificate.
+pub fn finish(h: bloodsun.Host, state: Mutex<bloodsun.State>, client: str, data: str)
+    needs { bloodsun.Crypto, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { Failed }
+{
+    let p = take(state, client, .Secret)?
+    let good = try {
+        let bytes = std.text.from_hex(data)?
+        if bytes.len() <= 16 { fail Failed { why: "Malformed secret" } }
+        let secret = bytes.view_of()[..16].to_vec()
+        let mixed = p.challenge.clone()
+        mixed.push_bytes(bloodsun.crypto.cert_signature(p.cert)?)
+        mixed.push_bytes(secret)
+        bloodsun.crypto.sha256(mixed)? == p.client_hash
+            && bloodsun.Crypto.verify(p.cert, secret, bytes.view_of()[16..]) == 0
+    } catch {
+        bloodsun.crypto.Refused {} | std.Malformed { at: _ } => fail Failed { why: "Malformed secret" },
+        Failed { why } => fail Failed { why: why.clone() },
+    }
+    if !good {
+        bloodsun.log("${p.address} didn't pair: the PIN was wrong")
+        fail Failed { why: "The PIN was wrong" }
+    }
+    try {
+        bloodsun.devices.add(h.dir, bloodsun.crypto.fingerprint(p.cert)?, p.name)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } | bloodsun.crypto.Refused {} => {
+            bloodsun.log("Couldn't save the paired device in ${h.dir}")
+            fail Failed { why: "The computer couldn't save the pairing" }
+        },
+    }
+    bloodsun.log("${p.name} is paired")
+}
