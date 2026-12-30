@@ -43,9 +43,9 @@ priv fn address(fd: i32, other_side: bool) -> str needs { bloodsun.Link } {
     std.text.from_utf8_lossy(out.view_range(0, n.to_u64()))
 }
 
-/// What the last stream showed.
-priv fn last_app(state: Mutex<bloodsun.State>) -> u64 {
-    state.with { mut s => if s.stream is .Some(last) { last.app } else { bloodsun.DESKTOP } }
+/// What the last stream showed, and whether it kept this computer quiet.
+priv fn last(state: Mutex<bloodsun.State>) -> (u64, bool) {
+    state.with { mut s => if s.stream is .Some(stream) { (stream.app, stream.quiet) } else { (bloodsun.DESKTOP, false) } }
 }
 
 priv fn server_info(h: bloodsun.Host, state: Mutex<bloodsun.State>, fd: i32, paired: bool) -> str needs { bloodsun.Link } {
@@ -63,7 +63,7 @@ priv fn server_info(h: bloodsun.Host, state: Mutex<bloodsun.State>, fd: i32, pai
     fields.push(field("LocalIP", address(fd, false)))
     fields.push(field("ServerCodecModeSupport", "$CODECS"))
     fields.push(field("PairStatus", if paired { "1" } else { "0" }))
-    fields.push(field("currentgame", if busy { "${last_app(state)}" } else { "0" }))
+    fields.push(field("currentgame", if busy { "${last(state).0}" } else { "0" }))
     fields.push(field("state", if busy { "SUNSHINE_SERVER_BUSY" } else { "SUNSHINE_SERVER_FREE" }))
     page(200, "OK", fields)
 }
@@ -108,8 +108,11 @@ priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i
     if version == 0 {
         return page(403, "This version of Moonlight is too old. Please update it.", refuse)
     }
-    // Not every client says what it resumes.
-    let app = (try std.text.parse_u64(r.param("appid"))).ok() ?? last_app(state)
+    // Not every client repeats these when it resumes.
+    let (last_app, last_quiet) = last(state)
+    let app = (try std.text.parse_u64(r.param("appid"))).ok() ?? last_app
+    let play_here = r.param("localAudioPlayMode")
+    let quiet = if play_here == "" { last_quiet } else { play_here == "0" }
     if app != bloodsun.DESKTOP && app != bloodsun.MIRROR { return page(404, "This computer doesn't have that app", refuse) }
     if bloodsun.Screen.allowed() == 0 {
         bloodsun.log("Blood Sun can't record the screen. Allow it in System Settings, Privacy & Security, Screen Recording")
@@ -127,6 +130,7 @@ priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i
         state.with { mut s =>
             s.launch = .Some(bloodsun.Launch {
                 app,
+                quiet,
                 key: key.clone(),
                 key_id,
                 ping: ping.clone(),

@@ -39,6 +39,7 @@ Package {
             frameworks: [
                 "AppKit",
                 "ApplicationServices",
+                "CoreAudio",
                 "CoreFoundation",
                 "CoreMedia",
                 "CoreVideo",

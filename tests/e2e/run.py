@@ -109,13 +109,13 @@ class Client:
         assert knows_pin, "the host didn't prove that it knows the PIN"
         return field(self.get("pair", secure=True, devicename="roth", updateState=1, phrase="pairchallenge"), "paired") == "1"
 
-    def stream(self, folder, width, height, fps, kbps, seconds, app="Mirror", **env):
+    def stream(self, folder, width, height, fps, kbps, seconds, app="Mirror", quiet=False, **env):
         info = self.get("serverinfo", secure=True)
         apps = dict(re.findall(r"<AppTitle>(.*?)</AppTitle>\s*<ID>(\d+)</ID>", self.get("applist", secure=True)))
         key, key_id = secrets.token_hex(16), secrets.randbelow(2**31)
         verb = "resume" if field(info, "currentgame") != "0" else "launch"
         page = self.get(verb, secure=True, appid=apps.get(app) or next(iter(apps.values())), mode=f"{width}x{height}x{fps}", additionalStates=1, sops=0, rikey=key,
-                        rikeyid=key_id, localAudioPlayMode=1, surroundAudioInfo=196610, corever=1)
+                        rikeyid=key_id, localAudioPlayMode=0 if quiet else 1, surroundAudioInfo=196610, corever=1)
         url = field(page, "sessionUrl0")
         assert url, page
         folder.mkdir(exist_ok=True)
@@ -167,6 +167,13 @@ class Desk:
         return f"mouse went {max(self.xs) - self.xs[0]:.0f} points right and came back to {self.xs[-1] - self.xs[0]:+.0f}, key presses {self.count() - self.keys}"
 
 
+def make_tone(folder, seconds):
+    with wave.open(str(folder / "tone.wav"), "wb") as w:
+        w.setparams((1, 2, 48000, 0, "NONE", ""))
+        w.writeframes(array.array("h", [int(16000 * math.sin(2 * math.pi * 440 * n / 48000)) for n in range(48000 * seconds)]).tobytes())
+    return folder / "tone.wav"
+
+
 def loudest(folder):
     """The strongest frequency in the recorded sound, and its level."""
     rate, size = 48000, 48000
@@ -175,6 +182,19 @@ def loudest(folder):
     power = lambda f: abs(sum(v * cmath.exp(-2j * cmath.pi * f * n / rate) for n, v in enumerate(part[:4800]))) / 2400
     best = max(range(100, 2000, 10), key=power)
     return f"strongest tone {best} Hz at {20 * math.log10(max(power(best), 1e-9) / 32768):.0f} dB"
+
+
+class Muted:
+    """Whether macOS is silencing one program, by its sound system's log."""
+
+    def __init__(self, name):
+        self.name, self.since = name, time.strftime("%Y-%m-%d %H:%M:%S")
+
+    def __bool__(self):
+        lines = subprocess.run(["/usr/bin/log", "show", "--start", self.since, "--style", "compact", "--info", "--debug", "--predicate",
+                                'process == "coreaudiod" AND eventMessage CONTAINS "Muter: Process"'], capture_output=True, text=True).stdout.splitlines()
+        mine = [line for line in lines if f"Process {self.name} " in line]
+        return bool(mine) and "AddMuter" in mine[-1]
 
 
 def field(page, name):
@@ -270,6 +290,38 @@ def check_endings(client, folder, server, keys):
     print("== Ctrl-C ended the stream, and the client was told")
 
 
+def check_quiet(client, folder, start):
+    """When Moonlight asks for it, the speakers are silent for as long as the stream lasts, and the client still gets the sound."""
+    small, name = (1280, 720, 60, 10000), f"bstone{os.getpid()}"
+    player = shutil.copy("/usr/bin/afplay", folder / name)
+    subprocess.run(["codesign", "-f", "-s", "-", player], check=True, capture_output=True)
+    server = start()
+    tone = subprocess.Popen([player, "-v", "0.02", make_tone(folder, 60)])
+    muted = Muted(name)
+    during = lambda **how: threading.Thread(target=client.stream, args=(folder / "quiet", *small, 5), kwargs=how)
+    try:
+        for quiet in (False, True):
+            thread = during(quiet=quiet)
+            thread.start()
+            time.sleep(3)
+            assert bool(muted) == quiet, f"the speakers were {'still playing' if quiet else 'silenced without being asked'}"
+            thread.join()
+            print("==", "quiet:" if quiet else "not quiet:", loudest(folder / "quiet"))
+        assert not muted, "the speakers stayed silent after the stream"
+        thread = during(quiet=True)
+        thread.start()
+        time.sleep(3)
+        assert muted
+        server.kill()
+        time.sleep(1)
+        assert not muted, "the speakers stayed silent after a crash"
+        thread.join()
+        print("== the speakers were silent during the stream, and came back after it and after the host was killed")
+    finally:
+        tone.terminate()
+        server.kill()
+
+
 def check_desktop(client, folder, start, place):
     """"Desktop" gives the client a screen in its own shape, and everything goes back afterwards."""
     size, desktop, before = (2796, 1290), (1398, 645), screens()
@@ -325,9 +377,9 @@ def main():
     options.add_argument("--folder", type=pathlib.Path, help="keep the client's certificate and the recordings here")
     options.add_argument("--pid", type=int, help="the running host's process, to measure its CPU use")
     options.add_argument("--seconds", type=int, default=8)
-    options.add_argument("--only", help="run just this stream, Endings or Desktop")
+    options.add_argument("--only", help="run just this stream, Endings, Desktop or Quiet")
     options.add_argument("--input", action="store_true", help="also move the mouse and press F13")
-    options.add_argument("--sound", action="store_true", help="also play a quiet 440 Hz tone and look for it")
+    options.add_argument("--sound", action="store_true", help="also play a quiet 440 Hz tone, look for it, and check that the speakers can be silenced")
     o = options.parse_args()
     build()
     folder = o.folder or pathlib.Path(tempfile.mkdtemp())
@@ -378,10 +430,7 @@ def main():
             before = usage(pid) if pid else None
             desk = Desk() if o.input else None
             if o.sound:
-                with wave.open(str(folder / "tone.wav"), "wb") as w:
-                    w.setparams((1, 2, 48000, 0, "NONE", ""))
-                    w.writeframes(array.array("h", [int(16000 * math.sin(2 * math.pi * 440 * n / 48000)) for n in range(48000 * o.seconds)]).tobytes())
-                tone = subprocess.Popen(["afplay", "-v", "0.02", folder / "tone.wav"])
+                tone = subprocess.Popen(["afplay", "-v", "0.02", make_tone(folder, o.seconds)])
             out = client.stream(folder / re.sub(r"\W+", "-", name), *settings, o.seconds, **extra)
             clock.terminate()
             if pid:
@@ -404,6 +453,10 @@ def main():
             server.terminate()
             server.wait()
             check_desktop(client, folder, start, o.input)
+        if server and o.sound and o.only in (None, "Quiet"):
+            server.terminate()
+            server.wait()
+            check_quiet(client, folder, start)
     finally:
         if server:
             server.terminate()

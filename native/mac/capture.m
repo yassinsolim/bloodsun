@@ -1,6 +1,9 @@
 // Screen and system sound through ScreenCaptureKit, video through VideoToolbox's hardware encoder.
 // Capture callbacks fill two bounded queues; the streaming threads wait on them.
 #import <AppKit/AppKit.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreMedia/CoreMedia.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -496,6 +499,35 @@ void bs_keep_awake(int32_t on) {
     } else if (!on && displayAssertion != kIOPMNullAssertionID) {
         IOPMAssertionRelease(displayAssertion);
         displayAssertion = kIOPMNullAssertionID;
+    }
+}
+
+// Silences the speakers, while ScreenCaptureKit still hears everything. A tap alone only silences
+// programs that start after it; with a device around it, macOS also silences the ones already
+// running. Both have to be private: macOS removes those when this process ends, however it ends,
+// but a shared tap would stay and keep the Mac silent.
+static AudioObjectID tap = kAudioObjectUnknown, tapDevice = kAudioObjectUnknown;
+
+int32_t bs_quiet(int32_t on) {
+    @autoreleasepool {
+        if (tapDevice != kAudioObjectUnknown) AudioHardwareDestroyAggregateDevice(tapDevice);
+        if (tap != kAudioObjectUnknown) AudioHardwareDestroyProcessTap(tap);
+        tapDevice = tap = kAudioObjectUnknown;
+        if (!on) return 0;
+        CATapDescription *all = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
+        all.name = @"Blood Sun";
+        all.privateTap = YES;
+        all.muteBehavior = CATapMuted;
+        if (AudioHardwareCreateProcessTap(all, &tap) != noErr) return -1;
+        NSDictionary *device = @{
+            @kAudioAggregateDeviceNameKey : @"Blood Sun",
+            @kAudioAggregateDeviceUIDKey : NSUUID.UUID.UUIDString,
+            @kAudioAggregateDeviceIsPrivateKey : @YES,
+            @kAudioAggregateDeviceTapListKey : @[ @{@kAudioSubTapUIDKey : all.UUID.UUIDString} ],
+        };
+        if (AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)device, &tapDevice) == noErr) return 0;
+        bs_quiet(0);
+        return -1;
     }
 }
 

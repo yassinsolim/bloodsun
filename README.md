@@ -42,6 +42,7 @@ These are environment variables. Sunshine uses the same ports, so quit it first 
 - A desktop in the device's shape, from phones to 4K and wide monitors
 - HEVC and H.264 up to 4K, at up to 120 frames a second in our tests
 - Stereo sound. Clients set to 5.1 also work, but only the front speakers play. 7.1 is untested
+- Silent speakers on the Mac while you stream. To hear it there too, turn on "Play audio on PC" (or similar) in Moonlight
 - Mouse, scrolling, keyboard and typed text
 - Encryption: always for input, and for video and sound when Moonlight asks for it
 - Repair of lost packets, tested with 5% loss
@@ -53,7 +54,6 @@ These are environment variables. Sunshine uses the same ports, so quit it first 
 - Controllers, touch and pens
 - HDR and AV1
 - Windows and Linux
-- Muting the Mac while you stream: its speakers keep playing
 - Starting apps and games by themselves
 - More than one viewer: a new one replaces the last
 
@@ -85,7 +85,7 @@ git clone --recursive https://github.com/moonlight-stream/moonlight-common-c /tm
 MOONLIGHT_COMMON=/tmp/moonlight-common-c tests/e2e/run.py
 ```
 
-It checks pairing with a right and a wrong PIN, seven kinds of streams (one with 5% packet loss), a client that vanishes, one client taking over from another, and stopping in the middle of a stream. It also checks that **Desktop** fills the picture, and that your screens go back afterwards, even if Blood Sun is killed. It needs [uv](https://docs.astral.sh/uv/), CMake and FFmpeg, shows a small clock in the corner of your screen while it runs, and changes the shape of your screen twice near the end.
+It checks pairing with a right and a wrong PIN, seven kinds of streams (one with 5% packet loss), a client that vanishes, one client taking over from another, and stopping in the middle of a stream. It also checks that **Desktop** fills the picture, and that your screens go back afterwards, even if Blood Sun is killed. With `--sound` it also plays a quiet tone, and checks that the speakers go silent and come back. It needs [uv](https://docs.astral.sh/uv/), CMake and FFmpeg, shows a small clock in the corner of your screen while it runs, and changes the shape of your screen twice near the end.
 
 ## Credits
 

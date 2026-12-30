@@ -73,6 +73,8 @@ pub shareable extern service Screen {
     fn free(capture: u64) = "bs_capture_free"
     fn clock_ns() -> u64 = "bs_clock_ns"
     fn keep_awake(on: i32) = "bs_keep_awake"
+    /// Silences the speakers. Only the streaming thread may call it.
+    fn quiet(on: i32) -> i32 = "bs_quiet"
     fn announce(name: [u8], port: u32) -> i32 = "bs_announce"
 }
 

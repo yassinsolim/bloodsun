@@ -168,12 +168,14 @@ priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.o
     let codec = if c.hevc { "HEVC" } else { "H.264" }
     let err: i32 = 0
     bloodsun.Screen.keep_awake(1)
+    if s.quiet && bloodsun.Screen.quiet(1) < 0 { bloodsun.log("macOS didn't silence the speakers, so they keep playing") }
     let screen = add_screen(h, s)
     let display = if screen is .Some(held) { held.id } else { 0 }
     let capture = bloodsun.Screen.start(display, c.width, c.height, c.fps, c.kbps, if c.hevc { 1 } else { 0 }, c.csc, mut err)
     if capture == 0 {
         bloodsun.log("Couldn't capture the screen (error $err)")
         if move screen is .Some(held) { bloodsun.fitted.Held.close(move held) }
+        let _ = bloodsun.Screen.quiet(0)
         bloodsun.Screen.keep_awake(0)
         return
     }
@@ -194,6 +196,7 @@ priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.o
     }
     bloodsun.Screen.free(capture)
     if move screen is .Some(held) { bloodsun.fitted.Held.close(move held) }
+    let _ = bloodsun.Screen.quiet(0)
     bloodsun.Screen.keep_awake(0)
     bloodsun.log("The stream ended")
 }

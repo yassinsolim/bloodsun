@@ -8,6 +8,8 @@ pub const MIRROR: u64 = 2
 /// A client that may connect next, from its launch request.
 pub struct Launch {
     app: u64
+    /// The sound should only play on the client.
+    quiet: bool
     /// The AES key for everything in the session.
     key: Vec<u8>
     /// The number the sound's encryption starts from.
@@ -26,6 +28,7 @@ pub struct Launch {
 pub struct Stream {
     id: u64
     app: u64
+    quiet: bool
     key: Vec<u8>
     key_id: u32
     ping: str
@@ -87,6 +90,7 @@ pub fn Host.begin(
         let stream = Stream {
             id: s.last_id,
             app: launch.app,
+            quiet: launch.quiet,
             key: launch.key.clone(),
             key_id: launch.key_id,
             ping: launch.ping.clone(),
