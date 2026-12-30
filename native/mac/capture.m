@@ -221,21 +221,32 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
     return error;
 }
 
-- (int)startWidth:(int)width height:(int)height fps:(int)fps kbps:(int)kbps hevc:(BOOL)hevc csc:(int)csc {
+- (int)startDisplay:(CGDirectDisplayID)wanted
+              width:(int)width
+             height:(int)height
+                fps:(int)fps
+               kbps:(int)kbps
+               hevc:(BOOL)hevc
+                csc:(int)csc {
     _fps = MAX(fps, 1);
     _wantKeyframe = YES;
     BOOL fullRange = csc & 1, bt709 = (csc >> 1) != 0;
 
     __block SCShareableContent *content = nil;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *error) {
-        content = c;
-        dispatch_semaphore_signal(done);
-    }];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     SCDisplay *display = nil;
-    for (SCDisplay *d in content.displays) {
-        if (d.displayID == CGMainDisplayID()) display = d;
+    // A screen that was just added can take a moment to show up here.
+    for (int attempt = 0; attempt < 20 && !display; attempt++) {
+        if (attempt > 0) usleep(100000);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *error) {
+            content = c;
+            dispatch_semaphore_signal(done);
+        }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == (wanted ? wanted : CGMainDisplayID())) display = d;
+        }
+        if (!wanted) break;
     }
     if (!display) display = content.displays.firstObject;
     if (!display) return -2;
@@ -415,11 +426,17 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
 @end
 
 // Returns 0 and writes the reason to `err` when capture can't start.
-uint64_t bs_capture_start(uint32_t width, uint32_t height, uint32_t fps, uint32_t kbps, uint32_t hevc, uint32_t csc,
-                          int32_t *err) {
+uint64_t bs_capture_start(uint32_t display, uint32_t width, uint32_t height, uint32_t fps, uint32_t kbps, uint32_t hevc,
+                          uint32_t csc, int32_t *err) {
     @autoreleasepool {
         FSCapture *capture = [FSCapture new];
-        *err = [capture startWidth:(int)width height:(int)height fps:(int)fps kbps:(int)kbps hevc:hevc != 0 csc:(int)csc];
+        *err = [capture startDisplay:display
+                               width:(int)width
+                              height:(int)height
+                                 fps:(int)fps
+                                kbps:(int)kbps
+                                hevc:hevc != 0
+                                 csc:(int)csc];
         if (*err != 0) {
             [capture stop];
             return 0;

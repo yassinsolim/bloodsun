@@ -141,6 +141,7 @@ int main(int argc, char **argv) {
     int seconds = atoi(argv[10]);
     for (int i = 0; i < seconds * 20 && !ended; i++) {
         usleep(50000);
+        if (getenv("PLACE") && i == 60) LiSendMousePositionEvent(config.width * 3 / 4, config.height / 4, config.width, config.height);
         if (getenv("INPUT") && i == 20) {
             // Moves the mouse a little and back, and presses F13, which does nothing.
             LiSendMouseMoveEvent(40, 0);

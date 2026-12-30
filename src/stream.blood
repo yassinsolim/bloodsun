@@ -140,6 +140,18 @@ priv fn send_audio(h: bloodsun.Host, s: bloodsun.Stream, capture: u64, socket: s
     bloodsun.Link.opus_free(encoder)
 }
 
+/// The screen for "Desktop". "Mirror" goes without.
+priv fn add_screen(h: bloodsun.Host, s: bloodsun.Stream) -> Option<bloodsun.fitted.Held>
+    needs { std.sys.Process, std.sys.Stdio }
+{
+    if s.app != bloodsun.DESKTOP { return .None }
+    let size = bloodsun.fitted.Size.for_picture(s.settings.width.to_u64(), s.settings.height.to_u64())
+    // At 60 redraws a second, a change waited 12 ms longer to be captured than at 120.
+    let screen = bloodsun.fitted.Held.open(h.program, size, std.num.max(s.settings.fps.to_u64(), 120))
+    if screen is .None { bloodsun.log("macOS didn't add a screen in the client's shape, so this shows the Mac's own") }
+    move screen
+}
+
 priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.os.Fd)
     needs {
         bloodsun.Crypto,
@@ -147,6 +159,7 @@ priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.o
         bloodsun.Screen,
         std.sys.Net,
         std.sys.Clock,
+        std.sys.Process,
         std.sys.Stdio,
         std.tasks.Tasks,
     }
@@ -155,9 +168,12 @@ priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.o
     let codec = if c.hevc { "HEVC" } else { "H.264" }
     let err: i32 = 0
     bloodsun.Screen.keep_awake(1)
-    let capture = bloodsun.Screen.start(c.width, c.height, c.fps, c.kbps, if c.hevc { 1 } else { 0 }, c.csc, mut err)
+    let screen = add_screen(h, s)
+    let display = if screen is .Some(held) { held.id } else { 0 }
+    let capture = bloodsun.Screen.start(display, c.width, c.height, c.fps, c.kbps, if c.hevc { 1 } else { 0 }, c.csc, mut err)
     if capture == 0 {
         bloodsun.log("Couldn't capture the screen (error $err)")
+        if move screen is .Some(held) { bloodsun.fitted.Held.close(move held) }
         bloodsun.Screen.keep_awake(0)
         return
     }
@@ -177,6 +193,7 @@ priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.o
         sound.join_ok()
     }
     bloodsun.Screen.free(capture)
+    if move screen is .Some(held) { bloodsun.fitted.Held.close(move held) }
     bloodsun.Screen.keep_awake(0)
     bloodsun.log("The stream ended")
 }
@@ -189,6 +206,7 @@ pub fn serve(h: bloodsun.Host, starts: std.sync.Channel<bloodsun.Stream>, video:
         bloodsun.Screen,
         std.sys.Net,
         std.sys.Clock,
+        std.sys.Process,
         std.sys.Stdio,
         std.tasks.Tasks,
     }

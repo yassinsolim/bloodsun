@@ -46,7 +46,19 @@ pub shareable extern service Link {
 /// The screen and the system's sound.
 pub shareable extern service Screen {
     fn allowed() -> i32 = "bs_screen_allowed"
-    fn start(width: u32, height: u32, fps: u32, kbps: u32, hevc: u32, csc: u32, mut err: i32) -> u64 = "bs_capture_start"
+    /// Adds a screen and moves the desktop onto it. Only the helper process may call it.
+    fn hold(width: u32, height: u32, scale: u32, fps: u32) -> u32 = "bs_display_hold"
+    /// `display` is a screen's number, or 0 for the main one.
+    fn start(
+        display: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        kbps: u32,
+        hevc: u32,
+        csc: u32,
+        mut err: i32,
+    ) -> u64 = "bs_capture_start"
     fn frame(
         capture: u64,
         timeout_ms: u32,

@@ -50,6 +50,11 @@ int main(int argc, char **argv) {
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         panel.contentView = [[Bar alloc] initWithFrame:frame];
         [panel orderFrontRegardless];
+        // Stay in the corner when a stream gives the desktop another shape.
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                        object:nil
+                                                         queue:nil
+                                                    usingBlock:^(NSNotification *note) { [panel setFrameOrigin:NSZeroPoint]; }];
         printf("%g %g\n", screen.frame.size.width, screen.frame.size.height);
         fflush(stdout);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (argc > 1 ? atoi(argv[1]) : 10) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{

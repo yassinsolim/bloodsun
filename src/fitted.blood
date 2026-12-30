@@ -1,0 +1,124 @@
+/// A screen in the client's shape, for as long as it's streaming. The desktop moves onto it, and the
+/// computer's own screens mirror it.
+namespace bloodsun.fitted
+
+/// A desktop's size in points, and how many pixels wide a point is.
+@derive(Copy, Eq, Show)
+pub struct Size {
+    width: u64
+    height: u64
+    scale: u64
+}
+
+/// A desktop with fewer lines than this is too small to work on.
+priv const MIN_LINES: u64 = 640
+/// The same for the width of an upright one. macOS refuses large text at 645 points across.
+priv const MIN_UPRIGHT: u64 = 720
+/// A picture with more lines than this is for a high-density screen.
+priv const MAX_PLAIN_LINES: u64 = 1440
+
+/// The desktop for a picture of `width` by `height`. Clients don't say how big their screen is, so
+/// its shape has to tell: only phones are between 1.8:1 and 2.3:1, and they need large text.
+pub fn Size.for_picture(width: u64, height: u64) -> Size {
+    let long = std.num.max(width, height)
+    let short = std.num.min(width, height)
+    let phone = long * 10 > short * 18 && long * 10 < short * 23
+    let scale: u64 = if phone || short > MAX_PLAIN_LINES { 2 } else { 1 }
+    let least = if width < height { MIN_UPRIGHT } else { MIN_LINES }
+    if short / scale >= least { return Size { width: width / scale, height: height / scale, scale } }
+    // Too small, so make the desktop larger and let the picture shrink it.
+    if !phone {
+        let times = (least + short - 1) / short
+        return Size { width: width * times, height: height * times, scale }
+    }
+    // Of the sizes that would do, the one that keeps the shape best.
+    let lines = least
+    let error = short
+    for candidate in least..(least + 32) {
+        let rest = candidate * long % short
+        let off = std.num.min(rest, short - rest)
+        if off < error {
+            lines = candidate
+            error = off
+        }
+    }
+    let across = (lines * long + short / 2) / short
+    if width > height { Size { width: across, height: lines, scale } } else { Size { width: lines, height: across, scale } }
+}
+
+/// The process that holds the screen. The screen goes when it does.
+pub linear struct Held {
+    /// The screen's number, for capturing it.
+    pub id: u32
+    priv helper: std.sys.IoChild
+}
+
+priv const START_WAIT: u64 = 8
+
+/// Starts `program`, which is this program, as the holder. `.None` when macOS won't add the screen.
+pub fn Held.open(program: str, size: Size, fps: u64) -> Option<Held> needs { std.sys.Process } {
+    let command = std.sys.argv_command([
+        program.clone(),
+        HOLD.clone(),
+        "${size.width}",
+        "${size.height}",
+        "${size.scale}",
+        "$fps",
+    ])
+    // In a group of its own, so that Ctrl-C reaches only the host, which stops this one afterwards.
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let helper = try { std.sys.spawn_io(command, options)? } catch { std.sys.IoError { kind: _, path: _ } => return .None }
+    let line = std.bytes.Bytes.new()
+    let id = try {
+        let _ = helper.read_stdout_within(mut line, START_WAIT * bloodsun.SECOND)?
+        std.text.parse_u64(line.to_str()?.trim())?
+    } catch { std.sys.IoError { kind: _, path: _ } | std.Malformed { at: _ } | std.Overflow {} => 0 }
+    if id == 0 {
+        helper.abort()
+        return .None
+    }
+    .Some(Held { id: id.to_u32(), helper: move helper })
+}
+
+pub fn Held.close(move h: Held) needs { std.sys.Process } {
+    let Held { id: _, helper } = move h
+    helper.abort()
+}
+
+/// The command that turns this program into the holder. Only the host runs it.
+pub const HOLD: str = "hold-screen"
+
+/// What the holder does, with the words after `HOLD`. It says which screen it made, then waits.
+pub fn hold(args: Vec<str>) -> u8 needs { bloodsun.Screen, std.sys.Stdio } fails { std.sys.IoError } {
+    let numbers: Vec<u32> = []
+    for arg in args { numbers.push(((try std.text.parse_u64(arg)).ok() ?? 0).to_u32()) }
+    if numbers.len() != 4 { return 1 }
+    let id = bloodsun.Screen.hold(numbers[0], numbers[1], numbers[2], numbers[3])
+    if id == 0 { return 1 }
+    std.sys.Stdio.write_out("$id\n")?
+    // The host never writes here. The pipe closes when the host is done, or when it dies.
+    let nothing = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut nothing)? > 0 {}
+    0
+}
+
+test "the desktop has the picture's shape" {
+    assert Size.for_picture(1920, 1080) == Size { width: 1920, height: 1080, scale: 1 }
+    assert Size.for_picture(3840, 2160) == Size { width: 1920, height: 1080, scale: 2 }
+    assert Size.for_picture(2388, 1668) == Size { width: 1194, height: 834, scale: 2 }
+    // Phones: one that fits exactly, the same without the edges around its camera, one held upright,
+    // and one that needs a larger desktop.
+    assert Size.for_picture(2796, 1290) == Size { width: 1398, height: 645, scale: 2 }
+    assert Size.for_picture(2442, 1290) == Size { width: 1221, height: 645, scale: 2 }
+    assert Size.for_picture(1290, 2796) == Size { width: 723, height: 1567, scale: 2 }
+    assert Size.for_picture(2556, 1179) == Size { width: 1420, height: 655, scale: 2 }
+    // A wide monitor isn't a phone.
+    assert Size.for_picture(3440, 1440) == Size { width: 3440, height: 1440, scale: 1 }
+    assert Size.for_picture(640, 360) == Size { width: 1280, height: 720, scale: 1 }
+}

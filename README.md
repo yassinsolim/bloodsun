@@ -21,7 +21,11 @@ blood build -o bloodsun
 2. macOS asks whether your terminal may record the screen and control the computer. Allow both in System Settings, under Privacy & Security, then start `./bloodsun` again.
 3. Open Moonlight on the other device. Your Mac shows up by itself. Choose it, and Moonlight shows a PIN.
 4. In a second terminal, run `./bloodsun pin 1234 "Living room TV"` with that PIN and any name you like.
-5. Choose **Desktop** in Moonlight.
+5. Choose what to stream in Moonlight:
+   - **Desktop** gives your Mac's desktop the shape of the device, so the picture fills it. Everything goes back when you stop.
+   - **Mirror** shows the Mac's screen as it is, for when someone is also working on it.
+
+On a phone, set the resolution in Moonlight's settings to **Full**, or to **Safe Area** to keep clear of the camera and the rounded corners. If the text is too small or too large, pick another size for the "Blood Sun" screen in System Settings, under Displays, while you stream. macOS remembers it for that device.
 
 `./bloodsun devices` lists the paired devices, and `./bloodsun forget NAME` removes one. Press Ctrl-C to stop.
 
@@ -35,11 +39,14 @@ These are environment variables. Sunshine uses the same ports, so quit it first 
 
 ## What works
 
+- A desktop in the device's shape, from phones to 4K and wide monitors
 - HEVC and H.264 up to 4K, at up to 120 frames a second in our tests
 - Stereo sound. Clients set to 5.1 also work, but only the front speakers play. 7.1 is untested
 - Mouse, scrolling, keyboard and typed text
 - Encryption: always for input, and for video and sound when Moonlight asks for it
 - Repair of lost packets, tested with 5% loss
+
+**Desktop** relies on a part of macOS that Apple doesn't document, so an update could break it. Blood Sun would then show the Mac's own screen.
 
 ## What's missing
 
@@ -47,7 +54,7 @@ These are environment variables. Sunshine uses the same ports, so quit it first 
 - HDR and AV1
 - Windows and Linux
 - Muting the Mac while you stream: its speakers keep playing
-- Starting apps: there's only the desktop
+- Starting apps and games by themselves
 - More than one viewer: a new one replaces the last
 
 ## How it compares
@@ -61,13 +68,15 @@ Delay from drawing something on the screen to the encoded picture reaching the c
 | 4K at 60 fps | 23.9 ms | 25.8 ms | 61.7 ms |
 | 4K at 60 fps, heavy motion | 25.6 ms | 27.3 ms | 60.0 ms |
 
+That's with **Mirror**, which shows what Sunshine shows. **Desktop** in an iPhone's shape (2796 by 1290 at 60 fps) took 16 to 17 ms.
+
 Blood Sun used 6 to 9% of one CPU core and up to 47 MB of memory. The Sunshine pre-release used 9 to 13% and up to 93 MB.
 
 The host and the client ran on the same Mac (M5, macOS 26), so this leaves out the network, decoding and the client's screen. Blood Sun and the pre-release took turns for three rounds of 8 seconds per stream; the stable version had one round. The gap to the pre-release is about 2 ms, and single rounds varied by up to 3 ms, so treat those two as close. Both set up Apple's encoder the same way, which Sunshine's developers worked out first. Sunshine also does far more than Blood Sun.
 
 ## How it works
 
-`src/` is the program: pairing, the handshake, packets, error correction and sessions, all in Blood. `native/` is a thin layer of C and Objective-C for what the system only offers there: ScreenCaptureKit, VideoToolbox, input events, OpenSSL, Opus and ENet.
+`src/` is the program: pairing, the handshake, packets, error correction and sessions, all in Blood. `native/` is a thin layer of C and Objective-C for what the system only offers there: ScreenCaptureKit, VideoToolbox, virtual displays, input events, OpenSSL, Opus and ENet.
 
 `blood test` runs the unit tests. The end-to-end test streams to a client without a window, built on Moonlight's own core library:
 
@@ -76,7 +85,7 @@ git clone --recursive https://github.com/moonlight-stream/moonlight-common-c /tm
 MOONLIGHT_COMMON=/tmp/moonlight-common-c tests/e2e/run.py
 ```
 
-It checks pairing with a right and a wrong PIN, seven kinds of streams (one with 5% packet loss), a client that vanishes, one client taking over from another, and stopping in the middle of a stream. It needs [uv](https://docs.astral.sh/uv/), CMake and FFmpeg, and it shows a small clock in the corner of your screen while it runs.
+It checks pairing with a right and a wrong PIN, seven kinds of streams (one with 5% packet loss), a client that vanishes, one client taking over from another, and stopping in the middle of a stream. It also checks that **Desktop** fills the picture, and that your screens go back afterwards, even if Blood Sun is killed. It needs [uv](https://docs.astral.sh/uv/), CMake and FFmpeg, shows a small clock in the corner of your screen while it runs, and changes the shape of your screen twice near the end.
 
 ## Credits
 

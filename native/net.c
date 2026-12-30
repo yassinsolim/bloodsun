@@ -1,5 +1,6 @@
 // ENet for the control stream, Opus for sound. Only one thread may use an ENet host.
 #include <enet/enet.h>
+#include <fcntl.h>
 #include <opus/opus_multistream.h>
 #include <stdint.h>
 #include <string.h>
@@ -15,7 +16,10 @@ uint64_t bs_enet_open(uint32_t port) {
     any.sin_addr.s_addr = htonl(INADDR_ANY);
     if (enet_address_set_address(&address, (struct sockaddr *)&any, sizeof any) != 0) return 0;
     enet_address_set_port(&address, (enet_uint16)port);
-    return (uint64_t)(uintptr_t)enet_host_create(AF_INET, &address, 8, 0, 0, 0);
+    ENetHost *host = enet_host_create(AF_INET, &address, 8, 0, 0, 0);
+    // Helper processes must not keep the port.
+    if (host) fcntl(host->socket, F_SETFD, FD_CLOEXEC);
+    return (uint64_t)(uintptr_t)host;
 }
 
 // Waits for one event. A received message is copied to `out`; one that doesn't fit is dropped.

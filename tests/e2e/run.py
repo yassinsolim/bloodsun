@@ -9,12 +9,27 @@ By default it starts its own Blood Sun on spare ports with a throwaway folder. `
 running host instead, such as Sunshine. Needs a checkout of moonlight-common-c, with submodules, in
 $MOONLIGHT_COMMON.
 """
-import argparse, array, cmath, datetime, hashlib, http.client, math, os, pathlib, re, secrets, shutil, signal, ssl, statistics, subprocess, sys, tempfile, threading, time, wave
+import argparse, array, cmath, ctypes, datetime, hashlib, http.client, math, os, pathlib, re, secrets, shutil, signal, ssl, statistics, subprocess, sys, tempfile, threading, time, wave
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.x509.oid import NameOID
+
+class Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class Rect(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+QUARTZ = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+QUARTZ.CGEventCreate.restype = ctypes.c_void_p
+QUARTZ.CGEventGetLocation.argtypes, QUARTZ.CGEventGetLocation.restype = [ctypes.c_void_p], Point
+QUARTZ.CGEventSourceCounterForEventType.restype = ctypes.c_uint32
+QUARTZ.CGWarpMouseCursorPosition.argtypes = [Point]
+QUARTZ.CGDisplayBounds.argtypes, QUARTZ.CGDisplayBounds.restype = [ctypes.c_uint32], Rect
 
 HERE = pathlib.Path(__file__).resolve().parent
 BUILD = pathlib.Path(tempfile.gettempdir()) / "bloodsun-e2e"
@@ -91,12 +106,12 @@ class Client:
         assert knows_pin, "the host didn't prove that it knows the PIN"
         return field(self.get("pair", secure=True, devicename="roth", updateState=1, phrase="pairchallenge"), "paired") == "1"
 
-    def stream(self, folder, width, height, fps, kbps, seconds, **env):
+    def stream(self, folder, width, height, fps, kbps, seconds, app="Mirror", **env):
         info = self.get("serverinfo", secure=True)
-        app = re.search(r"<ID>(\d+)</ID>", self.get("applist", secure=True)).group(1)
+        apps = dict(re.findall(r"<AppTitle>(.*?)</AppTitle>\s*<ID>(\d+)</ID>", self.get("applist", secure=True)))
         key, key_id = secrets.token_hex(16), secrets.randbelow(2**31)
         verb = "resume" if field(info, "currentgame") != "0" else "launch"
-        page = self.get(verb, secure=True, appid=app, mode=f"{width}x{height}x{fps}", additionalStates=1, sops=0, rikey=key,
+        page = self.get(verb, secure=True, appid=apps.get(app) or next(iter(apps.values())), mode=f"{width}x{height}x{fps}", additionalStates=1, sops=0, rikey=key,
                         rikeyid=key_id, localAudioPlayMode=1, surroundAudioInfo=196610, corever=1)
         url = field(page, "sessionUrl0")
         assert url, page
@@ -115,27 +130,32 @@ def usage(pid):
     return cpu, int(rss) / 1024
 
 
+def cursor():
+    return QUARTZ.CGEventGetLocation(QUARTZ.CGEventCreate(None))
+
+
+def screens():
+    """Each screen's number, place, size, and which screen it mirrors."""
+    ids, count = (ctypes.c_uint32 * 16)(), ctypes.c_uint32()
+    QUARTZ.CGGetOnlineDisplayList(16, ids, ctypes.byref(count))
+    boxes = [(i, QUARTZ.CGDisplayBounds(i)) for i in ids[: count.value]]
+    return sorted((i, b.x, b.y, b.width, b.height, QUARTZ.CGDisplayMirrorsDisplay(i)) for i, b in boxes)
+
+
 class Desk:
     """Watches this Mac's mouse and key presses."""
 
     def __init__(self):
-        import ctypes
-        self.lib = lib = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
-        class Point(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
-        lib.CGEventCreate.restype = ctypes.c_void_p
-        lib.CGEventGetLocation.argtypes, lib.CGEventGetLocation.restype = [ctypes.c_void_p], Point
-        lib.CGEventSourceCounterForEventType.restype = ctypes.c_uint32
         self.xs, self.keys, self.on = [], self.count(), True
         self.thread = threading.Thread(target=self.watch)
         self.thread.start()
 
     def count(self):
-        return self.lib.CGEventSourceCounterForEventType(1, 10)  # key presses that the HID system saw
+        return QUARTZ.CGEventSourceCounterForEventType(1, 10)  # key presses that the HID system saw
 
     def watch(self):
         while self.on:
-            self.xs.append(self.lib.CGEventGetLocation(self.lib.CGEventCreate(None)).x)
+            self.xs.append(cursor().x)
             time.sleep(0.02)
 
     def stop(self):
@@ -195,7 +215,7 @@ def report(name, out, folder, codec, size, seconds, screen):
         print(f"captured to sent: median {statistics.median(host):.1f} ms, 95% {statistics.quantiles(host, n=20)[18]:.1f} ms")
     if errors:
         print("decoder errors:", errors.splitlines()[:3], len(errors.splitlines()))
-    return len(rows), decoded, errors
+    return len(rows), decoded, errors, distinct
 
 
 def check_endings(client, folder, server):
@@ -237,6 +257,54 @@ def check_endings(client, folder, server):
     print("== Ctrl-C ended the stream, and the client was told")
 
 
+def check_desktop(client, folder, start, place):
+    """"Desktop" gives the client a screen in its own shape, and everything goes back afterwards."""
+    size, desktop, before = (2796, 1290), (1398, 645), screens()
+
+    def back(when):
+        begun = time.monotonic()
+        while screens() != before:
+            assert time.monotonic() - begun < 5, f"the screens didn't go back after {when}"
+            time.sleep(0.02)
+        return time.monotonic() - begun
+
+    server = start()
+    clock = subprocess.Popen([BUILD / "clock", "40", "16"], stdout=subprocess.PIPE)
+    try:
+        home, seen, streaming = cursor(), [], True
+        watch = threading.Thread(target=lambda: [(seen.append(cursor()), time.sleep(0.01)) for _ in iter(lambda: streaming, False)])
+        watch.start()
+        out = client.stream(folder / "desktop", *size, 60, 40000, 8, app="Desktop", **({"PLACE": "1"} if place else {}))
+        after_stream, streaming = back("the stream"), False
+        watch.join()
+        # The clock is only readable in the corner if the desktop fills the picture exactly.
+        count, decoded, errors, distinct = report("Desktop in an iPhone's shape", out, folder / "desktop", "hevc", size, 8, desktop)
+        assert decoded == count and not errors, "the video is damaged"
+        assert distinct > 8 * 30, "the desktop doesn't fill the picture"
+        if place:
+            QUARTZ.CGWarpMouseCursorPosition(home)
+            x, y = desktop[0] * 3 / 4, desktop[1] / 4
+            off = min(math.hypot(p.x - x, p.y - y) for p in seen)
+            assert off < 2, f"the mouse missed by {off:.0f} points"
+            print(f"mouse landed {off:.1f} points from where it was put")
+
+        thread = threading.Thread(target=client.stream, args=(folder / "crash", *size, 60, 20000, 10), kwargs={"app": "Desktop"})
+        thread.start()
+        begun = time.monotonic()
+        while screens() == before:
+            assert time.monotonic() - begun < 8, "the second stream didn't get a screen"
+            time.sleep(0.02)
+        time.sleep(1.5)
+        server.kill()
+        server.wait()
+        after_crash = back("a crash")
+        thread.join()
+        print(f"== the screens went back {after_stream:.1f} s after the stream, and {after_crash:.1f} s after the host was killed")
+    finally:
+        clock.terminate()
+        server.kill()
+
+
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--binary", default="./bloodsun")
@@ -244,8 +312,8 @@ def main():
     options.add_argument("--folder", type=pathlib.Path, help="keep the client's certificate and the recordings here")
     options.add_argument("--pid", type=int, help="the running host's process, to measure its CPU use")
     options.add_argument("--seconds", type=int, default=8)
-    options.add_argument("--only", help="run just this stream")
-    options.add_argument("--input", action="store_true", help="also move the mouse a little and press F13")
+    options.add_argument("--only", help="run just this stream, or Desktop")
+    options.add_argument("--input", action="store_true", help="also move the mouse and press F13")
     options.add_argument("--sound", action="store_true", help="also play a quiet 440 Hz tone and look for it")
     o = options.parse_args()
     build()
@@ -259,8 +327,13 @@ def main():
         env = {**os.environ, "BLOODSUN_HOME": str(folder / "home"), "BLOODSUN_PORT": str(port), "BLOODSUN_NAME": "Blood Sun test"}
         shutil.rmtree(folder / "home", ignore_errors=True)
         log = open(folder / "server.log", "w")
-        server = subprocess.Popen([o.binary], env=env, stdout=log, stderr=log)
-        time.sleep(1.5)
+
+        def start():
+            process = subprocess.Popen([o.binary], env=env, stdout=log, stderr=log)
+            time.sleep(1.5)
+            return process
+
+        server = start()
     try:
         client = Client(host, port, folder)
         if server:
@@ -306,7 +379,7 @@ def main():
             if o.sound:
                 tone.terminate()
                 out += "\n" + loudest(folder / re.sub(r"\W+", "-", name))
-            count, decoded, errors = report(name, out, folder / re.sub(r"\W+", "-", name), codec, settings[:2], o.seconds, screen)
+            count, decoded, errors, _ = report(name, out, folder / re.sub(r"\W+", "-", name), codec, settings[:2], o.seconds, screen)
             if server:
                 assert count > o.seconds * 10, "too few frames"
                 if "loss" not in name:
@@ -314,6 +387,10 @@ def main():
             time.sleep(1)
         if server and not o.only:
             check_endings(client, folder, server)
+        if server and o.only in (None, "Desktop"):
+            server.terminate()
+            server.wait()
+            check_desktop(client, folder, start, o.input)
     finally:
         if server:
             server.terminate()

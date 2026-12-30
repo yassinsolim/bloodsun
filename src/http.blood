@@ -33,8 +33,6 @@ priv fn page(status: u64, message: str, fields: str) -> str {
     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"$status\" status_message=\"${escape(message)}\">\n$fields</root>\n"
 }
 
-/// The one app there is.
-priv const DESKTOP: u64 = 1
 /// H.264 and HEVC.
 priv const CODECS: u64 = 257
 
@@ -45,7 +43,12 @@ priv fn address(fd: i32, other_side: bool) -> str needs { bloodsun.Link } {
     std.text.from_utf8_lossy(out.view_range(0, n.to_u64()))
 }
 
-priv fn server_info(h: bloodsun.Host, fd: i32, paired: bool) -> str needs { bloodsun.Link } {
+/// What the last stream showed.
+priv fn last_app(state: Mutex<bloodsun.State>) -> u64 {
+    state.with { mut s => if s.stream is .Some(last) { last.app } else { bloodsun.DESKTOP } }
+}
+
+priv fn server_info(h: bloodsun.Host, state: Mutex<bloodsun.State>, fd: i32, paired: bool) -> str needs { bloodsun.Link } {
     let busy = h.live.load(.Acquire) != 0
     let fields = ""
     fields.push(field("hostname", h.name))
@@ -60,7 +63,7 @@ priv fn server_info(h: bloodsun.Host, fd: i32, paired: bool) -> str needs { bloo
     fields.push(field("LocalIP", address(fd, false)))
     fields.push(field("ServerCodecModeSupport", "$CODECS"))
     fields.push(field("PairStatus", if paired { "1" } else { "0" }))
-    fields.push(field("currentgame", if busy { "$DESKTOP" } else { "0" }))
+    fields.push(field("currentgame", if busy { "${last_app(state)}" } else { "0" }))
     fields.push(field("state", if busy { "SUNSHINE_SERVER_BUSY" } else { "SUNSHINE_SERVER_FREE" }))
     page(200, "OK", fields)
 }
@@ -94,8 +97,8 @@ priv fn pair(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32
 /// How long the client has to connect after it asked for a stream.
 priv const LAUNCH_WAIT: u64 = 15
 
-/// Launching and resuming are the same here: the desktop is always there. A new stream replaces
-/// the old one.
+/// Launching and resuming are the same here: the screen is always there. A new stream replaces the
+/// old one.
 priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, result: str) -> str
     needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Clock, std.sys.Stdio }
 {
@@ -105,6 +108,9 @@ priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i
     if version == 0 {
         return page(403, "This version of Moonlight is too old. Please update it.", refuse)
     }
+    // Not every client says what it resumes.
+    let app = (try std.text.parse_u64(r.param("appid"))).ok() ?? last_app(state)
+    if app != bloodsun.DESKTOP && app != bloodsun.MIRROR { return page(404, "This computer doesn't have that app", refuse) }
     if bloodsun.Screen.allowed() == 0 {
         bloodsun.log("Blood Sun can't record the screen. Allow it in System Settings, Privacy & Security, Screen Recording")
         return page(503, "The computer has to allow screen recording first.", refuse)
@@ -120,6 +126,7 @@ priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i
         let expires = std.sys.Clock.now() + LAUNCH_WAIT * bloodsun.SECOND
         state.with { mut s =>
             s.launch = .Some(bloodsun.Launch {
+                app,
                 key: key.clone(),
                 key_id,
                 ping: ping.clone(),
@@ -135,6 +142,10 @@ priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i
     page(200, "OK", "${field("sessionUrl0", url)}${field(result, "1")}")
 }
 
+priv fn app(title: str, id: u64) -> str {
+    "<App>\n${field("IsHdrSupported", "0")}${field("AppTitle", title)}${field("ID", "$id")}</App>\n"
+}
+
 /// The page for a request, or `.None` when there isn't one.
 priv fn route(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, secure: bool, paired: bool) -> Option<str>
     needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
@@ -143,11 +154,10 @@ priv fn route(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i3
     if secure && !paired {
         return .Some(page(401, "The client is not authorized. Certificate verification failed.", ""))
     }
-    if r.path == "/serverinfo" { return .Some(server_info(h, fd, paired)) }
+    if r.path == "/serverinfo" { return .Some(server_info(h, state, fd, paired)) }
     if !secure { return .None }
     if r.path == "/applist" {
-        let app = "${field("IsHdrSupported", "0")}${field("AppTitle", "Desktop")}${field("ID", "$DESKTOP")}"
-        return .Some(page(200, "OK", "<App>\n$app</App>\n"))
+        return .Some(page(200, "OK", "${app("Desktop", bloodsun.DESKTOP)}${app("Mirror", bloodsun.MIRROR)}"))
     }
     if r.path == "/launch" { return .Some(launch(h, state, r, fd, "gamesession")) }
     if r.path == "/resume" { return .Some(launch(h, state, r, fd, "resume")) }
