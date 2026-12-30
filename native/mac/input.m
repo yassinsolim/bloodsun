@@ -4,11 +4,12 @@
 #include <math.h>
 #include <stdint.h>
 
-enum { LEFT = 1, MIDDLE = 2, RIGHT = 3, SIDE_BACK = 4, SIDE_FORWARD = 5 };
+enum { LEFT = 1, MIDDLE = 2, RIGHT = 3, SIDE_BACK = 4, SIDE_FORWARD = 5, KEYS = 128 };
 
 static CGEventSourceRef source;
 static CGEventFlags modifiers;
 static uint32_t buttonsDown;
+static BOOL keysDown[KEYS];  // by Mac key code
 static CGPoint clickPoint;
 static double clickTime;
 static int64_t clickCount;
@@ -143,6 +144,8 @@ static CGEventFlags flagFor(int32_t code) {
 }
 
 void bs_key(int32_t code, int32_t down) {
+    if (code < 0 || code >= KEYS) return;
+    keysDown[code] = down != 0;
     CGEventFlags flag = flagFor(code);
     if (flag) {
         static const CGEventFlags device[4] = {
@@ -187,9 +190,8 @@ void bs_input_release(void) {
     for (int32_t button = LEFT; button <= SIDE_FORWARD; button++) {
         if (buttonsDown & (1u << button)) bs_mouse_button(button, 0);
     }
-    static const int32_t codes[8] = {0x38, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36};
-    for (int i = 0; i < 8; i++) {
-        if (modifiers & flagFor(codes[i]) & 0xFFFF) bs_key(codes[i], 0);
+    for (int32_t code = 0; code < KEYS; code++) {
+        if (keysDown[code]) bs_key(code, 0);
     }
     modifiers = 0;
 }

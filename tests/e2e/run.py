@@ -29,6 +29,9 @@ QUARTZ.CGEventCreate.restype = ctypes.c_void_p
 QUARTZ.CGEventGetLocation.argtypes, QUARTZ.CGEventGetLocation.restype = [ctypes.c_void_p], Point
 QUARTZ.CGEventSourceCounterForEventType.restype = ctypes.c_uint32
 QUARTZ.CGWarpMouseCursorPosition.argtypes = [Point]
+QUARTZ.CGEventSourceKeyState.argtypes, QUARTZ.CGEventSourceKeyState.restype = [ctypes.c_int32, ctypes.c_uint16], ctypes.c_bool
+QUARTZ.CGEventCreateKeyboardEvent.argtypes, QUARTZ.CGEventCreateKeyboardEvent.restype = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool], ctypes.c_void_p
+QUARTZ.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
 QUARTZ.CGDisplayBounds.argtypes, QUARTZ.CGDisplayBounds.restype = [ctypes.c_uint32], Rect
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -218,18 +221,28 @@ def report(name, out, folder, codec, size, seconds, screen):
     return len(rows), decoded, errors, distinct
 
 
-def check_endings(client, folder, server):
+def check_endings(client, folder, server, keys):
     small = (1280, 720, 60, 10000)
     busy = lambda: field(client.get("serverinfo", secure=True), "currentgame") != "0"
     assert not busy(), "the session outlived its client"
 
-    client.stream(folder / "vanish", *small, 2, VANISH="1")
+    f13 = 0x69
+    held = lambda: QUARTZ.CGEventSourceKeyState(1, f13)
+    client.stream(folder / "vanish", *small, 2, VANISH="1", **({"HOLD": "1"} if keys else {}))
     gone = time.monotonic()
+    assert held() == keys, "the client's key press didn't arrive"
     assert busy(), "the session ended before the client could come back"
     while busy():
         assert time.monotonic() - gone < 15, "the host never noticed that the client was gone"
         time.sleep(0.5)
     print(f"== a client that vanished was noticed after {time.monotonic() - gone:.0f} s")
+    if keys:
+        time.sleep(0.5)
+        stuck = held()
+        if stuck:
+            QUARTZ.CGEventPost(0, QUARTZ.CGEventCreateKeyboardEvent(None, f13, False))
+        assert not stuck, "the key it held stayed down"
+        print("== the key it held was let go")
 
     first = {}
     thread = threading.Thread(target=lambda: first.update(out=client.stream(folder / "first", *small, 10)))
@@ -312,7 +325,7 @@ def main():
     options.add_argument("--folder", type=pathlib.Path, help="keep the client's certificate and the recordings here")
     options.add_argument("--pid", type=int, help="the running host's process, to measure its CPU use")
     options.add_argument("--seconds", type=int, default=8)
-    options.add_argument("--only", help="run just this stream, or Desktop")
+    options.add_argument("--only", help="run just this stream, Endings or Desktop")
     options.add_argument("--input", action="store_true", help="also move the mouse and press F13")
     options.add_argument("--sound", action="store_true", help="also play a quiet 440 Hz tone and look for it")
     o = options.parse_args()
@@ -385,8 +398,8 @@ def main():
                 if "loss" not in name:
                     assert decoded == count and not errors, "the video is damaged"
             time.sleep(1)
-        if server and not o.only:
-            check_endings(client, folder, server)
+        if server and o.only in (None, "Endings"):
+            check_endings(client, folder, server, o.input)
         if server and o.only in (None, "Desktop"):
             server.terminate()
             server.wait()

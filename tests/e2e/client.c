@@ -142,6 +142,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < seconds * 20 && !ended; i++) {
         usleep(50000);
         if (getenv("PLACE") && i == 60) LiSendMousePositionEvent(config.width * 3 / 4, config.height / 4, config.width, config.height);
+        if (getenv("HOLD") && i == 20) LiSendKeyboardEvent((short)0x807C, KEY_ACTION_DOWN, 0);  // F13, never let go
         if (getenv("INPUT") && i == 20) {
             // Moves the mouse a little and back, and presses F13, which does nothing.
             LiSendMouseMoveEvent(40, 0);
