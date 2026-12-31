@@ -28,13 +28,14 @@ jobs:
         run: |
           curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz
           shasum -a 256 -c <<< "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  blood.tar.gz"
-          tar -xzf blood.tar.gz
-          ./bin/blood --version
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood-bin" blood
+          "$RUNNER_TEMP/blood-bin/blood" --version
       - name: Check
-        run: PATH="$PWD/bin:$PATH" blood check
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" blood check
       - name: Lint
-        run: PATH="$PWD/bin:$PATH" blood lint .
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" blood lint .
       - name: Build
-        run: PATH="$PWD/bin:$PATH" CPPFLAGS="$(brew --prefix openssl@3)/include" LDFLAGS="$(brew --prefix openssl@3)/lib" blood build -o bloodsun
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" CPPFLAGS="$(brew --prefix openssl@3)/include" LDFLAGS="$(brew --prefix openssl@3)/lib" blood build -o bloodsun
       - name: Test
-        run: PATH="$PWD/bin:$PATH" CPPFLAGS="$(brew --prefix openssl@3)/include" LDFLAGS="$(brew --prefix openssl@3)/lib" blood test
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" CPPFLAGS="$(brew --prefix openssl@3)/include" LDFLAGS="$(brew --prefix openssl@3)/lib" blood test
