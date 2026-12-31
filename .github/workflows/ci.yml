@@ -29,7 +29,7 @@ jobs:
           curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz
           shasum -a 256 -c <<< "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  blood.tar.gz"
           mkdir -p "$RUNNER_TEMP/blood-bin"
-          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood-bin" blood
+          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood-bin"
           "$RUNNER_TEMP/blood-bin/blood" --version
       - name: Check
         run: PATH="$RUNNER_TEMP/blood-bin:$PATH" blood check
