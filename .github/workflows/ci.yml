@@ -1,0 +1,44 @@
+name: ci
+
+# Every push builds the whole program on a Mac with Apple silicon: `blood build` links OpenSSL and
+# Opus from Homebrew, and compiles the C and Objective-C in native/. `blood test` then runs the
+# unit tests, and `blood check` and `blood lint` run everywhere else they can: the source is
+# platform-independent at the type level, but a full compile needs macOS headers.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Homebrew dependencies
+        run: brew install openssl@3 opus
+      - name: Install Blood
+        run: |
+          curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz
+          shasum -a 256 -c <<< "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  blood.tar.gz"
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood-bin"
+          "$RUNNER_TEMP/blood-bin/blood" --version
+      - name: Check
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" blood check
+      - name: Lint
+        # Advisory: `blood lint` exits 1 on the warnings the source carries on purpose (its
+        # commented catch-and-continue in the network paths), so report them without failing.
+        continue-on-error: true
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" blood lint .
+      - name: Build
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" CPPFLAGS="$(brew --prefix openssl@3)/include" LDFLAGS="$(brew --prefix openssl@3)/lib" blood build -o bloodsun
+      - name: Test
+        run: PATH="$RUNNER_TEMP/blood-bin:$PATH" CPPFLAGS="$(brew --prefix openssl@3)/include" LDFLAGS="$(brew --prefix openssl@3)/lib" blood test
