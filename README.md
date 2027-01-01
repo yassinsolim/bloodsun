@@ -55,7 +55,7 @@ These are environment variables. Sunshine uses the same ports, so quit it first 
 - Mouse, scrolling, keyboard and typed text
 - Encryption: always for input, and for video and sound when Moonlight asks for it
 - Repair of lost packets, tested with 5% loss
-- Streams that go on when macOS interrupts the screen recording
+- Streams that go on when macOS interrupts the screen recording, or when you close the lid of a MacBook that is plugged in. On battery, a closed lid puts it to sleep
 
 **Desktop** relies on a part of macOS that Apple doesn't document, so an update could break it. Blood Sun would then show the Mac's own screen.
 
