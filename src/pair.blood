@@ -26,6 +26,8 @@ pub struct Pairing {
     client_hash: Vec<u8> = []
 }
 
+pub fn Pairing.waits_for_pin(p: Pairing) -> bool { p.step == .Pin }
+
 priv const PIN_WAIT: u64 = 120
 priv const STEP_WAIT: u64 = 15
 
@@ -101,7 +103,7 @@ pub fn start(h: bloodsun.Host, state: Mutex<bloodsun.State>, client: str, salt: 
     bloodsun.log("$address wants to pair. Type the PIN it shows: bloodsun pin 1234")
     while std.sys.Clock.now() < now + PIN_WAIT * bloodsun.SECOND {
         let current = state.with { mut s => if s.pairing is .Some(p) { p.id == id } else { false } }
-        if !current { fail Failed { why: "Replaced by a newer request" } }
+        if !current { fail Failed { why: "Cancelled, or replaced by a newer request" } }
         if take_pin(h.dir) is .Some(typed) {
             let mixed = salt_bytes.clone()
             mixed.push_bytes(typed.0)
@@ -127,6 +129,13 @@ pub fn start(h: bloodsun.Host, state: Mutex<bloodsun.State>, client: str, salt: 
     }
     state.with { mut s => s.pairing = .None }
     fail Failed { why: "Nobody typed the PIN in time" }
+}
+
+/// Turns away the device that waits for its PIN.
+pub fn cancel(state: Mutex<bloodsun.State>) {
+    state.with { mut s =>
+        if s.pairing is .Some(p) && p.waits_for_pin() { s.pairing = .None }
+    }
 }
 
 /// Takes the current pairing out of the state if it expects `step`. A step can't be repeated: the

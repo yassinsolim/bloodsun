@@ -72,11 +72,14 @@ priv fn everywhere(port: u16) -> std.sys.SocketAddr {
     .V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port }
 }
 
-priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.listen(
-        everywhere(port),
-        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None },
-    )?
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, Problem } {
+    let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None }
+    try { std.sys.Net.listen(everywhere(port), options)? } catch {
+        std.sys.IoError { kind: .Other { code }, path: _ } if code == std.os.EADDRINUSE => fail Problem {
+            what: "Another program is using port $port. It's probably Sunshine, or Blood Sun in a terminal. Quit that one first.",
+        },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: path.clone() },
+    }
 }
 
 priv fn open_udp(port: u16) -> std.os.Fd needs { Link, std.sys.Net } fails { std.sys.IoError } {
@@ -99,6 +102,7 @@ priv fn share(dir: str)
         Link,
         Screen,
         Input,
+        Menu,
         std.sys.Env,
         std.sys.Fs,
         std.sys.Net,
@@ -153,8 +157,10 @@ priv fn share(dir: str)
     let starts: std.sync.Channel<Stream> = std.sync.Channel.new(8)
     defer std.sync.Channel.release(move starts)
 
-    if Screen.allowed() == 0 { log("Allow Blood Sun in System Settings, Privacy & Security, Screen Recording. Then start it again.") }
-    if Input.allowed() == 0 { log("For the mouse and keyboard, also allow it under Accessibility.") }
+    // The app has a window for these.
+    let in_app = Menu.present() == 1
+    if !in_app && Screen.allowed() == 0 { log("Allow Blood Sun in System Settings, Privacy & Security, Screen Recording. Then start it again.") }
+    if !in_app && Input.allowed() == 0 { log("For the mouse and keyboard, also allow it under Accessibility.") }
     let _ = Screen.announce(name, port.to_u32())
     log("Blood Sun is sharing this computer as \"$name\". Open Moonlight on another device and choose it.")
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -162,18 +168,16 @@ priv fn share(dir: str)
     scope {
         let work = fork {
             let _ = all {
-                // A client that waits for its PIN keeps one of these busy.
                 http.serve(h, state, plain, 0),
-                http.serve(h, state, plain, 0),
-                http.serve(h, state, plain, 0),
-                http.serve(h, state, secure, context),
-                http.serve(h, state, secure, context),
                 http.serve(h, state, secure, context),
                 rtsp.serve(h, state, starts, handshake),
                 control.serve(h, state, enet),
                 stream.serve(h, starts, video, audio),
+                menu.serve(h, state),
             }
         }
+        // macOS wants an app on the main thread. It takes care of quitting too.
+        if in_app { Menu.run() }
         // Ctrl-C, or being told to quit.
         let _ = try std.sys.Signals.wait(signals, .None)
         // Ending the session makes the control thread let go of held keys and tell the client.
@@ -199,6 +203,12 @@ priv fn forget(dir: str, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { 
     std.sys.Stdio.write_out("Removed $name\n")?
 }
 
+/// Says why sharing didn't start, in a window when there's no terminal to say it in.
+priv fn complain(what: str) needs { Menu, std.sys.Stdio } {
+    log(what)
+    if Menu.present() == 1 { Menu.alert(what) }
+}
+
 pub fn main() -> u8
     needs {
         std.sys.Env,
@@ -210,12 +220,12 @@ pub fn main() -> u8
         std.sys.Stdio,
     }
 {
-    try {
-        let args = std.os.args()
-        let command = args.get_cloned(0) ?? ""
+    let args = std.os.args()
+    let command = args.get_cloned(0) ?? ""
+    let problem = try {
         let value = args.get_cloned(1) ?? ""
         if command == "" {
-            provide { Crypto, Link, Screen, Input, std.os.Libc, std.tasks.PoolTasks } { share(home()?)? }
+            provide { Crypto, Link, Screen, Input, Menu, std.os.Libc, std.tasks.PoolTasks } { share(home()?)? }
         } else if command == "pin" {
             if !pair.is_pin(value) { fail Problem { what: "The PIN is the four digits that Moonlight shows" } }
             pair.give_pin(home()?, value, args.get_cloned(2) ?? "")?
@@ -228,10 +238,12 @@ pub fn main() -> u8
         } else {
             std.sys.Stdio.write_out(HELP)?
         }
-        0
+        return 0
     } catch {
-        Problem { what } => { log(what); 1 },
-        std.sys.IoError { kind, path } => { log("$path: $kind"); 1 },
-        std.Malformed { at: _ } => { log("A file in the settings folder is damaged"); 1 },
+        Problem { what } => what.clone(),
+        std.sys.IoError { kind, path } => "$path: $kind",
+        std.Malformed { at: _ } => "A file in the settings folder is damaged",
     }
+    if command == "" { provide { Menu } { complain(problem) } } else { log(problem) }
+    1
 }

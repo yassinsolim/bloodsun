@@ -7,6 +7,8 @@ pub const MIRROR: u64 = 2
 
 /// A client that may connect next, from its launch request.
 pub struct Launch {
+    /// The name of the paired device that asked.
+    device: str
     app: u64
     /// The sound should only play on the client.
     quiet: bool
@@ -27,6 +29,7 @@ pub struct Launch {
 /// A session the client has fully described.
 pub struct Stream {
     id: u64
+    device: str
     app: u64
     quiet: bool
     key: Vec<u8>
@@ -89,6 +92,7 @@ pub fn Host.begin(
         s.last_id += 1
         let stream = Stream {
             id: s.last_id,
+            device: launch.device.clone(),
             app: launch.app,
             quiet: launch.quiet,
             key: launch.key.clone(),

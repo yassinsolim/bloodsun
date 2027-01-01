@@ -89,3 +89,14 @@ pub shareable extern service Input {
     fn text(text: [u8]) = "bs_type_text"
     fn release() = "bs_input_release"
 }
+
+/// The menu bar app.
+pub shareable extern service Menu {
+    /// Whether this program was started as an app.
+    fn present() -> i32 = "bs_menu_present"
+    /// Runs the app on the main thread, until the user quits. It doesn't return.
+    fn run() = "bs_menu_run"
+    fn show(name: [u8], viewer: [u8], asking: [u8], devices: [u8]) = "bs_menu_show"
+    fn next(timeout_ms: u32, mut out: [u8], mut len: u32) -> i32 = "bs_menu_next"
+    fn alert(text: [u8]) = "bs_menu_alert"
+}

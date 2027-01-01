@@ -174,10 +174,10 @@ def make_tone(folder, seconds):
     return folder / "tone.wav"
 
 
-def loudest(folder):
+def loudest(folder, channels=2):
     """The strongest frequency in the recorded sound, and its level."""
     rate, size = 48000, 48000
-    data = array.array("h", (folder / "sound.pcm").read_bytes())[::2]
+    data = array.array("h", (folder / "sound.pcm").read_bytes())[::channels]
     part = data[len(data) // 2:][:size]
     power = lambda f: abs(sum(v * cmath.exp(-2j * cmath.pi * f * n / rate) for n, v in enumerate(part[:4800]))) / 2400
     best = max(range(100, 2000, 10), key=power)
@@ -440,7 +440,7 @@ def main():
                 out += "\n" + desk.stop()
             if o.sound:
                 tone.terminate()
-                out += "\n" + loudest(folder / re.sub(r"\W+", "-", name))
+                out += "\n" + loudest(folder / re.sub(r"\W+", "-", name), 6 if "SURROUND" in extra else 2)
             count, decoded, errors, _ = report(name, out, folder / re.sub(r"\W+", "-", name), codec, settings[:2], o.seconds, screen)
             if server:
                 assert count > o.seconds * 10, "too few frames"

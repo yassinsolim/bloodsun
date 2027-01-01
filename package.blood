@@ -21,7 +21,7 @@ Package {
             libs: ["ssl", "crypto", "opus"]
         }
         macos: Link {
-            c_sources: ["native/mac/capture.m", "native/mac/display.m", "native/mac/input.m"]
+            c_sources: ["native/mac/capture.m", "native/mac/display.m", "native/mac/input.m", "native/mac/menu.m"]
             c_flags: [
                 "-O2",
                 "-fobjc-arc",
@@ -46,6 +46,7 @@ Package {
                 "Foundation",
                 "IOKit",
                 "ScreenCaptureKit",
+                "ServiceManagement",
                 "VideoToolbox",
             ]
             ld_flags: ["-L/opt/homebrew/lib"]

@@ -28,7 +28,8 @@ priv fn parse(text: str) -> Vec<Device> {
     out
 }
 
-pub fn save(dir: str, devices: Vec<Device>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// The reverse of `parse`.
+pub fn lines(devices: Vec<Device>) -> str {
     let text = ""
     for d in devices {
         text.push(d.fingerprint)
@@ -36,25 +37,36 @@ pub fn save(dir: str, devices: Vec<Device>) needs { std.sys.Fs } fails { std.sys
         text.push(d.name)
         text.push("\n")
     }
-    std.sys.Fs.write_atomic(path(dir), text)?
+    text
+}
+
+pub fn save(dir: str, devices: Vec<Device>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path(dir), lines(devices))?
 }
 
 /// Adds a device, or renames it when it's already there.
 pub fn add(dir: str, fingerprint: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let devices = list(dir)?
     devices.retain { d => d.fingerprint != fingerprint }
-    devices.push(Device { fingerprint: fingerprint.clone(), name: name.clone() })
+    devices.push(Device { fingerprint: fingerprint.clone(), name: name.replace("\n", " ") })
     save(dir, devices)?
 }
 
-/// `false` when the file can't be read, so a broken file locks everyone out.
-pub fn knows(dir: str, fingerprint: str) -> bool needs { std.sys.Fs } {
-    if fingerprint.len() == 0 { return false }
-    let devices = try { list(dir)? } catch { std.sys.IoError { kind: _, path: _ } => return false }
+pub fn remove(dir: str, fingerprint: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let devices = list(dir)?
+    devices.retain { d => d.fingerprint != fingerprint }
+    save(dir, devices)?
+}
+
+/// The name of a paired device. When the file can't be read there are none, so a broken file locks
+/// everyone out.
+pub fn name_of(dir: str, fingerprint: str) -> Option<str> needs { std.sys.Fs } {
+    if fingerprint.len() == 0 { return .None }
+    let devices = try { list(dir)? } catch { std.sys.IoError { kind: _, path: _ } => return .None }
     for d in devices {
-        if d.fingerprint == fingerprint { return true }
+        if d.fingerprint == fingerprint { return .Some(d.name.clone()) }
     }
-    false
+    .None
 }
 
 test "names keep their spaces" {
@@ -62,4 +74,5 @@ test "names keep their spaces" {
     assert devices.len() == 2
     assert devices[0].fingerprint == "ab12" && devices[0].name == "Living room TV"
     assert devices[1].name == "Thor"
+    assert lines(devices) == "ab12 Living room TV\ncd34 Thor\n"
 }

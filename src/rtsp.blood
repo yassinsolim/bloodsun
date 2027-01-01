@@ -216,7 +216,16 @@ priv fn answer(h: bloodsun.Host, state: Mutex<bloodsun.State>, starts: std.sync.
     }
 }
 
+/// Connections answered at the same time, so that one that says nothing doesn't hold up the rest.
+priv const WORKERS: u64 = 4
+
 pub fn serve(h: bloodsun.Host, state: Mutex<bloodsun.State>, starts: std.sync.Channel<bloodsun.Stream>, listener: std.os.Fd)
+    needs { bloodsun.Crypto, bloodsun.Link, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    std.tasks.for_n_unordered(WORKERS, WORKERS) { _ => work(h, state, starts, listener) }
+}
+
+priv fn work(h: bloodsun.Host, state: Mutex<bloodsun.State>, starts: std.sync.Channel<bloodsun.Stream>, listener: std.os.Fd)
     needs { bloodsun.Crypto, bloodsun.Link, std.sys.Net, std.sys.Clock, std.sys.Stdio }
 {
     while true {

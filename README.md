@@ -1,3 +1,5 @@
+<img src="native/mac/app/icon.svg" width="128" alt="">
+
 # Blood Sun
 
 Stream your Mac's screen and sound to any device that runs [Moonlight](https://moonlight-stream.org), and use its mouse and keyboard from there. Blood Sun does the job of [Sunshine](https://github.com/LizardByte/Sunshine) and is written in [Blood](https://blood-lang.org).
@@ -12,22 +14,29 @@ You need a Mac with Apple silicon, macOS 15 or later (tested on macOS 26), [Home
 brew install openssl@4 opus
 git clone https://github.com/yassinsolim/bloodsun
 cd bloodsun
-blood build -o bloodsun
+./build-app.sh
 ```
+
+Then move `build/Blood Sun.app` to your Applications folder and open it.
+
+macOS ties the app's permissions to its signature, so a new build normally has to be allowed again. If you have a certificate from Xcode, build with `BLOODSUN_SIGN="Apple Development" ./build-app.sh` to keep them.
 
 ## Use
 
-1. Run `./bloodsun`.
-2. macOS asks whether your terminal may record the screen and control the computer. Allow both in System Settings, under Privacy & Security, then start `./bloodsun` again.
-3. Open Moonlight on the other device. Your Mac shows up by itself. Choose it, and Moonlight shows a PIN.
-4. In a second terminal, run `./bloodsun pin 1234 "Living room TV"` with that PIN and any name you like.
-5. Choose what to stream in Moonlight:
+1. Open Blood Sun. Its window helps you allow what it needs: recording the screen and sound, and using the mouse and keyboard. macOS also asks about devices on your network.
+2. Open Moonlight on the other device. Your Mac shows up by itself. Choose it, and Moonlight shows a PIN.
+3. A window opens on the Mac. Type the PIN there, and give the device a name.
+4. Choose what to stream in Moonlight:
    - **Desktop** gives your Mac's desktop the shape of the device, so the picture fills it. Everything goes back when you stop.
    - **Mirror** shows the Mac's screen as it is, for when someone is also working on it.
 
+Blood Sun lives in the menu bar. There you can stop a stream, remove devices and turn on **Start at Login**. If its icon doesn't fit there, open the app again: **Options** in its window has the same menu.
+
 On a phone, set the resolution in Moonlight's settings to **Full**, or to **Safe Area** to keep clear of the camera and the rounded corners. If the text is too small or too large, pick another size for the "Blood Sun" screen in System Settings, under Displays, while you stream. macOS remembers it for that device.
 
-`./bloodsun devices` lists the paired devices, and `./bloodsun forget NAME` removes one. Press Ctrl-C to stop.
+### In a terminal
+
+Without the app, build with `blood build -o bloodsun` and run `./bloodsun`. Then it's your terminal that needs the permissions. Pair with `./bloodsun pin 1234 "Living room TV"` in a second terminal. `./bloodsun devices` lists the paired devices, and `./bloodsun forget NAME` removes one. Press Ctrl-C to stop.
 
 | Setting | What it does | Normally |
 |---|---|---|
@@ -76,7 +85,7 @@ The host and the client ran on the same Mac (M5, macOS 26), so this leaves out t
 
 ## How it works
 
-`src/` is the program: pairing, the handshake, packets, error correction and sessions, all in Blood. `native/` is a thin layer of C and Objective-C for what the system only offers there: ScreenCaptureKit, VideoToolbox, virtual displays, input events, OpenSSL, Opus and ENet.
+`src/` is the program: pairing, the handshake, packets, error correction and sessions, all in Blood. `native/` is a thin layer of C and Objective-C for what the system only offers there: ScreenCaptureKit, VideoToolbox, virtual displays, input events, the menu bar and windows, OpenSSL, Opus and ENet.
 
 `blood test` runs the unit tests. The end-to-end test streams to a client without a window, built on Moonlight's own core library:
 

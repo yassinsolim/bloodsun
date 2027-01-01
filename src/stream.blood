@@ -179,7 +179,7 @@ priv fn run(h: bloodsun.Host, s: bloodsun.Stream, video: std.os.Fd, audio: std.o
         bloodsun.Screen.keep_awake(0)
         return
     }
-    bloodsun.log("Streaming ${c.width}x${c.height} at ${c.fps} fps, $codec, ${c.kbps / 1000} Mbit/s")
+    bloodsun.log("Streaming to ${s.device}: ${c.width}x${c.height} at ${c.fps} fps, $codec, ${c.kbps / 1000} Mbit/s")
     scope {
         let pictures = fork { send_video(h, s, capture, video) }
         let sound = fork { send_audio(h, s, capture, audio) }

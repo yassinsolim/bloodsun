@@ -3,6 +3,11 @@
 namespace bloodsun.http
 
 priv const MAX_REQUEST: u64 = 16384
+/// How long a client may take to send its request.
+priv const REQUEST_WAIT: u64 = 3
+/// Connections answered at the same time, for each port. A client that waits for its PIN keeps one,
+/// and one that says nothing keeps one for a few seconds.
+priv const WORKERS: u64 = 8
 
 priv struct Request {
     path: str
@@ -99,7 +104,7 @@ priv const LAUNCH_WAIT: u64 = 15
 
 /// Launching and resuming are the same here: the screen is always there. A new stream replaces the
 /// old one.
-priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, result: str) -> str
+priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, device: str, result: str) -> str
     needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Clock, std.sys.Stdio }
 {
     let refuse = "<$result>0</$result>\n"
@@ -129,6 +134,7 @@ priv fn launch(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i
         let expires = std.sys.Clock.now() + LAUNCH_WAIT * bloodsun.SECOND
         state.with { mut s =>
             s.launch = .Some(bloodsun.Launch {
+                device: device.clone(),
                 app,
                 quiet,
                 key: key.clone(),
@@ -151,20 +157,21 @@ priv fn app(title: str, id: u64) -> str {
 }
 
 /// The page for a request, or `.None` when there isn't one.
-priv fn route(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, secure: bool, paired: bool) -> Option<str>
+priv fn route(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i32, secure: bool, device: Option<str>) -> Option<str>
     needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
+    let paired = device is .Some(_)
     if r.path == "/pair" { return .Some(pair(h, state, r, fd, paired)) }
     if secure && !paired {
         return .Some(page(401, "The client is not authorized. Certificate verification failed.", ""))
     }
     if r.path == "/serverinfo" { return .Some(server_info(h, state, fd, paired)) }
-    if !secure { return .None }
+    let .Some(name) = device else { return .None }
     if r.path == "/applist" {
         return .Some(page(200, "OK", "${app("Desktop", bloodsun.DESKTOP)}${app("Mirror", bloodsun.MIRROR)}"))
     }
-    if r.path == "/launch" { return .Some(launch(h, state, r, fd, "gamesession")) }
-    if r.path == "/resume" { return .Some(launch(h, state, r, fd, "resume")) }
+    if r.path == "/launch" { return .Some(launch(h, state, r, fd, name, "gamesession")) }
+    if r.path == "/resume" { return .Some(launch(h, state, r, fd, name, "resume")) }
     if r.path == "/cancel" {
         h.live.store(0, .Release)
         return .Some(page(200, "OK", field("cancel", "1")))
@@ -173,9 +180,10 @@ priv fn route(h: bloodsun.Host, state: Mutex<bloodsun.State>, r: Request, fd: i3
 }
 
 /// Reads up to the end of the request's headers. `tls` is 0 for a plain connection.
-priv fn read_head(fd: std.os.Fd, tls: u64) -> Option<str> needs { bloodsun.Crypto, std.sys.Net } {
+priv fn read_head(fd: std.os.Fd, tls: u64) -> Option<str> needs { bloodsun.Crypto, std.sys.Net, std.sys.Clock } {
     let data = std.bytes.Bytes.with_capacity(4096)
-    while data.len() < MAX_REQUEST {
+    let end = std.sys.Clock.now() + REQUEST_WAIT * bloodsun.SECOND
+    while data.len() < MAX_REQUEST && std.sys.Clock.now() < end {
         let at = data.len()
         if tls != 0 {
             data.resize(at + 4096, 0)
@@ -200,8 +208,8 @@ priv fn answer(h: bloodsun.Host, state: Mutex<bloodsun.State>, fd: std.os.Fd, tl
 {
     let .Some(head) = read_head(fd, tls) else { return }
     let .Some(request) = parse(head) else { return }
-    let paired = bloodsun.devices.knows(h.dir, fingerprint)
-    let found = route(h, state, request, fd.borrow().raw_fd(), tls != 0, paired)
+    let device = bloodsun.devices.name_of(h.dir, fingerprint)
+    let found = route(h, state, request, fd.borrow().raw_fd(), tls != 0, device)
     let (status, body) = match move found {
         .Some(body) => ("200 OK", body),
         .None => ("404 Not Found", page(404, "Not found", "")),
@@ -214,15 +222,30 @@ priv fn answer(h: bloodsun.Host, state: Mutex<bloodsun.State>, fd: std.os.Fd, tl
     }
 }
 
-/// Answers one connection at a time. `context` is the TLS context, or 0 for plain HTTP.
+/// Answers connections. `context` is the TLS context, or 0 for plain HTTP.
 pub fn serve(h: bloodsun.Host, state: Mutex<bloodsun.State>, listener: std.os.Fd, context: u64)
+    needs {
+        bloodsun.Crypto,
+        bloodsun.Link,
+        bloodsun.Screen,
+        std.sys.Net,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+    }
+{
+    std.tasks.for_n_unordered(WORKERS, WORKERS) { _ => work(h, state, listener, context) }
+}
+
+priv fn work(h: bloodsun.Host, state: Mutex<bloodsun.State>, listener: std.os.Fd, context: u64)
     needs { bloodsun.Crypto, bloodsun.Link, bloodsun.Screen, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
     while true {
         try {
             let fd = std.sys.Net.accept(listener)?
             let raw = fd.borrow().raw_fd()
-            let _ = bloodsun.Link.fd_timeout(raw, 5000)
+            let _ = bloodsun.Link.fd_timeout(raw, (REQUEST_WAIT * 1000).to_u32())
             if context == 0 {
                 answer(h, state, fd, 0, "")
             } else {
