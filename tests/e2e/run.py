@@ -9,7 +9,7 @@ By default it starts its own Blood Sun on spare ports with a throwaway folder. `
 running host instead, such as Sunshine. Needs a checkout of moonlight-common-c, with submodules, in
 $MOONLIGHT_COMMON.
 """
-import argparse, array, cmath, ctypes, datetime, hashlib, http.client, math, os, pathlib, re, secrets, shutil, signal, ssl, statistics, subprocess, sys, tempfile, threading, time, wave
+import argparse, array, cmath, concurrent.futures, ctypes, datetime, hashlib, http.client, math, os, pathlib, re, secrets, shutil, signal, socket, ssl, statistics, subprocess, sys, tempfile, threading, time, wave
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -175,13 +175,21 @@ def make_tone(folder, seconds):
 
 
 def loudest(folder, channels=2):
-    """The strongest frequency in the recorded sound, and its level."""
-    rate, size = 48000, 48000
+    """The strongest frequency in the recorded sound, and its level in dB."""
+    rate, size = 48000, 4800
     data = array.array("h", (folder / "sound.pcm").read_bytes())[::channels]
     part = data[len(data) // 2:][:size]
-    power = lambda f: abs(sum(v * cmath.exp(-2j * cmath.pi * f * n / rate) for n, v in enumerate(part[:4800]))) / 2400
+    assert len(part) == size, "the client got no sound"
+    power = lambda f: abs(sum(v * cmath.exp(-2j * cmath.pi * f * n / rate) for n, v in enumerate(part))) / (size / 2)
     best = max(range(100, 2000, 10), key=power)
-    return f"strongest tone {best} Hz at {20 * math.log10(max(power(best), 1e-9) / 32768):.0f} dB"
+    return best, 20 * math.log10(max(power(best), 1e-9) / 32768)
+
+
+def check_tone(folder, channels=2):
+    """The client has to hear the tone from `make_tone`, which plays at about -40 dB."""
+    tone, level = loudest(folder, channels)
+    assert tone == 440 and level > -50, f"the client didn't hear the tone: strongest is {tone} Hz at {level:.0f} dB"
+    return f"heard the {tone} Hz tone at {level:.0f} dB"
 
 
 class Muted:
@@ -298,24 +306,26 @@ def check_quiet(client, folder, start):
     server = start()
     tone = subprocess.Popen([player, "-v", "0.02", make_tone(folder, 60)])
     muted = Muted(name)
-    during = lambda **how: threading.Thread(target=client.stream, args=(folder / "quiet", *small, 5), kwargs=how)
+    # Unlike a plain thread, this passes on what went wrong in the client.
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    during = lambda name, quiet: pool.submit(client.stream, folder / name, *small, 5, quiet=quiet)
     try:
-        for quiet in (False, True):
-            thread = during(quiet=quiet)
-            thread.start()
+        for name, quiet in (("sound-loud", False), ("sound-quiet", True)):
+            shutil.rmtree(folder / name, ignore_errors=True)
+            stream = during(name, quiet)
             time.sleep(3)
             assert bool(muted) == quiet, f"the speakers were {'still playing' if quiet else 'silenced without being asked'}"
-            thread.join()
-            print("==", "quiet:" if quiet else "not quiet:", loudest(folder / "quiet"))
+            out = stream.result()
+            assert "ended=0" in out, out
+            print("==", "quiet:" if quiet else "not quiet:", check_tone(folder / name))
         assert not muted, "the speakers stayed silent after the stream"
-        thread = during(quiet=True)
-        thread.start()
+        stream = during("sound-crash", True)
         time.sleep(3)
-        assert muted
+        assert muted, "the speakers were still playing"
         server.kill()
         time.sleep(1)
         assert not muted, "the speakers stayed silent after a crash"
-        thread.join()
+        stream.result()
         print("== the speakers were silent during the stream, and came back after it and after the host was killed")
     finally:
         tone.terminate()
@@ -410,7 +420,8 @@ def main():
     folder = o.folder or pathlib.Path(tempfile.mkdtemp())
     folder.mkdir(exist_ok=True)
     server = None
-    host, port = "127.0.0.1", 50989
+    # From 49152 on, macOS gives ports to other programs for their outgoing connections.
+    host, port = "127.0.0.1", 46989
     if o.host:
         host, port = o.host.split(":")[0], int(o.host.split(":")[1])
     else:
@@ -420,7 +431,17 @@ def main():
 
         def start():
             process = subprocess.Popen([o.binary], env=env, stdout=log, stderr=log)
-            time.sleep(1.5)
+            begun = time.monotonic()
+            for needed in (port, port - 5, port + 21):
+                while True:
+                    try:
+                        socket.create_connection((host, needed), timeout=1).close()
+                        break
+                    except OSError:
+                        if process.poll() is not None or time.monotonic() - begun > 10:
+                            process.kill()
+                            sys.exit("the host didn't start: " + (folder / "server.log").read_text())
+                        time.sleep(0.05)
             return process
 
         server = start()
@@ -465,7 +486,7 @@ def main():
                 out += "\n" + desk.stop()
             if o.sound:
                 tone.terminate()
-                out += "\n" + loudest(folder / re.sub(r"\W+", "-", name), 6 if "SURROUND" in extra else 2)
+                out += "\n" + check_tone(folder / re.sub(r"\W+", "-", name), 6 if "SURROUND" in extra else 2)
             count, decoded, errors, _ = report(name, out, folder / re.sub(r"\W+", "-", name), codec, settings[:2], o.seconds, screen)
             if server:
                 assert count > o.seconds * 10, "too few frames"
