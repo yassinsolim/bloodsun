@@ -75,6 +75,7 @@ pub shareable extern service Screen {
     fn keep_awake(on: i32) = "bs_keep_awake"
     /// Silences the speakers. Only the streaming thread may call it.
     fn quiet(on: i32) -> i32 = "bs_quiet"
+    fn computer_name(mut out: [u8]) -> i32 = "bs_computer_name"
     fn announce(name: [u8], port: u32) -> i32 = "bs_announce"
 }
 

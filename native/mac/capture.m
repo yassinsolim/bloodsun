@@ -7,6 +7,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dns_sd.h>
 #include <pthread.h>
@@ -617,6 +618,17 @@ int32_t bs_quiet(int32_t on) {
         if (AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)device, &tapDevice) == noErr) return 0;
         bs_quiet(0);
         return -1;
+    }
+}
+
+// The name from System Settings. The host name won't do: it changes with the network. Returns its
+// length, or -1.
+int32_t bs_computer_name(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *name = [CFBridgingRelease(SCDynamicStoreCopyComputerName(NULL, NULL)) dataUsingEncoding:NSUTF8StringEncoding];
+        if (name.length == 0 || name.length > cap) return -1;
+        memcpy(out, name.bytes, name.length);
+        return (int32_t)name.length;
     }
 }
 

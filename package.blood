@@ -47,6 +47,7 @@ Package {
                 "IOKit",
                 "ScreenCaptureKit",
                 "ServiceManagement",
+                "SystemConfiguration",
                 "VideoToolbox",
             ]
             ld_flags: ["-L/opt/homebrew/lib"]

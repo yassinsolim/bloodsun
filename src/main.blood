@@ -62,6 +62,13 @@ priv fn identity(dir: str) -> (str, str)
     (std.sys.Fs.read_text(cert_path)?, std.sys.Fs.read_text(key_path)?)
 }
 
+priv fn computer_name() -> str needs { Screen, std.sys.Env } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.zeroed(256)
+    let n = Screen.computer_name(mut out.slice_mut(0, 256))
+    if n <= 0 { return std.sys.Env.hostname()? }
+    std.text.from_utf8_lossy(out.view_range(0, n.to_u64()))
+}
+
 /// This computer's lasting id, taken from its certificate.
 priv fn uuid(cert: str) -> str needs { Crypto } fails { Problem } {
     let f = try { crypto.fingerprint(cert)? } catch { crypto.Refused {} => fail Problem { what: "cert.pem is damaged" } }
@@ -121,7 +128,7 @@ priv fn share(dir: str)
         if n < 1029 || n > 65000 { fail Problem { what: "BLOODSUN_PORT has to be from 1029 to 65000" } }
         port = n.to_u16()
     }
-    let name = std.sys.Env.var("BLOODSUN_NAME") ?? std.sys.Env.hostname()?.replace(".local", "")
+    let name = std.sys.Env.var("BLOODSUN_NAME") ?? computer_name()?
     make_home(dir)?
     let (cert, key) = identity(dir)?
     let context = Crypto.tls_new(cert, key)
