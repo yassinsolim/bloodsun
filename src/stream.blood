@@ -50,7 +50,7 @@ priv fn send_video(h: bloodsun.Host, s: bloodsun.Stream, capture: u64, socket: s
         let captured: u64 = 0
         let got = bloodsun.Screen.frame(capture, 10, mut buffer.slice_mut(0, MAX_FRAME), mut length, mut flags, mut captured)
         if got == -1 {
-            bloodsun.log("Screen capture stopped")
+            if h.is_live(s.id) { bloodsun.log("Screen capture stopped") }
             h.end(s.id)
             return
         }

@@ -322,6 +322,31 @@ def check_quiet(client, folder, start):
         server.kill()
 
 
+def check_recovery(client, folder, server):
+    """A stream goes on when macOS stops the capture, as it does when the display goes off."""
+    size, home = (1920, 1080), screens()[0][3:5]
+    breaks = {
+        "macOS's recording service died": ("Mirror", ["killall", "-9", "replayd"]),
+        "the screen being captured went away": ("Desktop", ["pkill", "-9", "-P", str(server.pid)]),
+    }
+    for name, (app, command) in breaks.items():
+        clock = subprocess.Popen([BUILD / "clock", "24", "16"], stdout=subprocess.PIPE, text=True)
+        clock.stdout.readline()
+        threading.Timer(5, lambda: subprocess.run(command, check=True)).start()
+        out = client.stream(folder / "recovery", *size, 60, 20000, 14, app=app)
+        clock.terminate()
+        # The Mac's own screen has another shape than the virtual one, so only the clock on the former is readable here.
+        count, decoded, errors, distinct = report(name, out, folder / "recovery", "hevc", size, 14, home)
+        assert "ended=0" in out, "the stream ended"
+        assert decoded == count and not errors, "the video is damaged"
+        rows = [line.split(",") for line in (folder / "recovery/frames.csv").read_text().splitlines()]
+        end = int(rows[-1][3])
+        late = sum(int(row[3]) > end - 3e9 for row in rows)
+        assert late > 3 * 40, f"the picture stayed frozen: {late} pictures in the last 3 s"
+        print(f"== {name}, and the stream went on")
+        time.sleep(1)
+
+
 def check_desktop(client, folder, start, place):
     """"Desktop" gives the client a screen in its own shape, and everything goes back afterwards."""
     size, desktop, before = (2796, 1290), (1398, 645), screens()
@@ -377,7 +402,7 @@ def main():
     options.add_argument("--folder", type=pathlib.Path, help="keep the client's certificate and the recordings here")
     options.add_argument("--pid", type=int, help="the running host's process, to measure its CPU use")
     options.add_argument("--seconds", type=int, default=8)
-    options.add_argument("--only", help="run just this stream, Endings, Desktop or Quiet")
+    options.add_argument("--only", help="run just this stream, Recovery, Endings, Desktop or Quiet")
     options.add_argument("--input", action="store_true", help="also move the mouse and press F13")
     options.add_argument("--sound", action="store_true", help="also play a quiet 440 Hz tone, look for it, and check that the speakers can be silenced")
     o = options.parse_args()
@@ -447,6 +472,8 @@ def main():
                 if "loss" not in name:
                     assert decoded == count and not errors, "the video is damaged"
             time.sleep(1)
+        if server and o.only in (None, "Recovery"):
+            check_recovery(client, folder, server)
         if server and o.only in (None, "Endings"):
             check_endings(client, folder, server, o.input)
         if server and o.only in (None, "Desktop"):

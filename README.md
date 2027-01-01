@@ -55,6 +55,7 @@ These are environment variables. Sunshine uses the same ports, so quit it first 
 - Mouse, scrolling, keyboard and typed text
 - Encryption: always for input, and for video and sound when Moonlight asks for it
 - Repair of lost packets, tested with 5% loss
+- Streams that go on when macOS interrupts the screen recording
 
 **Desktop** relies on a part of macOS that Apple doesn't document, so an update could break it. Blood Sun would then show the Mac's own screen.
 
@@ -94,7 +95,7 @@ git clone --recursive https://github.com/moonlight-stream/moonlight-common-c /tm
 MOONLIGHT_COMMON=/tmp/moonlight-common-c tests/e2e/run.py
 ```
 
-It checks pairing with a right and a wrong PIN, seven kinds of streams (one with 5% packet loss), a client that vanishes, one client taking over from another, and stopping in the middle of a stream. It also checks that **Desktop** fills the picture, and that your screens go back afterwards, even if Blood Sun is killed. With `--sound` it also plays a quiet tone, and checks that the speakers go silent and come back. It needs [uv](https://docs.astral.sh/uv/), CMake and FFmpeg, shows a small clock in the corner of your screen while it runs, and changes the shape of your screen twice near the end.
+It checks pairing with a right and a wrong PIN, seven kinds of streams (one with 5% packet loss), an interrupted recording, a client that vanishes, one client taking over from another, and stopping in the middle of a stream. It also checks that **Desktop** fills the picture, and that your screens go back afterwards, even if Blood Sun is killed. With `--sound` it also plays a quiet tone, and checks that the speakers go silent and come back. It needs [uv](https://docs.astral.sh/uv/), CMake and FFmpeg, shows a small clock in the corner of your screen while it runs, restarts macOS's recording service once (which also interrupts other apps that record the screen), and changes the shape of your screen twice near the end.
 
 ## Credits
 

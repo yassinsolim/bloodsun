@@ -15,6 +15,8 @@
 
 enum { MAX_FRAMES = 16, MAX_ENCODING = 3, SPEEDUP = 2, AUDIO_SECONDS = 1, SAMPLE_RATE = 48000, IDLE_MS = 50 };
 enum { FLAG_KEYFRAME = 1 };
+// How long to keep trying when macOS stops the capture, as it does when the display goes off.
+enum { RECOVER_SECONDS = 15, RETRY_MS = 250, ANSWER_SECONDS = 5, SILENT_SECONDS = 2 };
 
 @interface FSFrame : NSObject
 @property(nonatomic) NSMutableData *data;
@@ -28,15 +30,19 @@ enum { FLAG_KEYFRAME = 1 };
 @end
 
 @implementation FSCapture {
-    SCStream *_stream;
+    SCStream *_stream;  // only touched on _startQueue
+    SCStreamConfiguration *_config;
+    CGDirectDisplayID _wanted;
     VTCompressionSessionRef _encoder;
-    dispatch_queue_t _videoQueue, _audioQueue;
+    dispatch_queue_t _videoQueue, _audioQueue, _startQueue;
     dispatch_source_t _idleTimer;
     CVPixelBufferRef _lastImage;
     uint64_t _lastSubmitNs;
     int64_t _nextPts;
     int _fps;
     atomic_int _encoding;
+    _Atomic uint64_t _heardNs;  // when sound last arrived, or 0 without sound
+    atomic_bool _checking;
     BOOL _wantKeyframe;  // only touched on _videoQueue
 
     pthread_mutex_t _lock;
@@ -48,6 +54,11 @@ enum { FLAG_KEYFRAME = 1 };
 }
 
 static uint64_t nowNs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+// macOS's recording service can die before it answers.
+static BOOL answered(dispatch_semaphore_t done) {
+    return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, ANSWER_SECONDS * NSEC_PER_SEC)) == 0;
+}
 
 static BOOL waitUntil(pthread_cond_t *cond, pthread_mutex_t *lock, uint64_t deadline) {
     uint64_t now = nowNs();
@@ -69,6 +80,7 @@ static BOOL waitUntil(pthread_cond_t *cond, pthread_mutex_t *lock, uint64_t dead
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     _videoQueue = dispatch_queue_create("bloodsun.video", attr);
     _audioQueue = dispatch_queue_create("bloodsun.audio", attr);
+    _startQueue = dispatch_queue_create("bloodsun.start", attr);
     return self;
 }
 
@@ -219,22 +231,15 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
         error = startError;
         dispatch_semaphore_signal(done);
     }];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (!answered(done)) {
+        [stream stopCaptureWithCompletionHandler:nil];
+        return [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorInternalError userInfo:nil];
+    }
     if (!error) _stream = stream;
     return error;
 }
 
-- (int)startDisplay:(CGDirectDisplayID)wanted
-              width:(int)width
-             height:(int)height
-                fps:(int)fps
-               kbps:(int)kbps
-               hevc:(BOOL)hevc
-                csc:(int)csc {
-    _fps = MAX(fps, 1);
-    _wantKeyframe = YES;
-    BOOL fullRange = csc & 1, bt709 = (csc >> 1) != 0;
-
+- (SCDisplay *)findDisplay {
     __block SCShareableContent *content = nil;
     SCDisplay *display = nil;
     // A screen that was just added can take a moment to show up here.
@@ -245,14 +250,80 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
             content = c;
             dispatch_semaphore_signal(done);
         }];
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        if (!answered(done)) return nil;
         for (SCDisplay *d in content.displays) {
-            if (d.displayID == (wanted ? wanted : CGMainDisplayID())) display = d;
+            if (d.displayID == (_wanted ? _wanted : CGMainDisplayID())) display = d;
         }
-        if (!wanted) break;
+        if (!_wanted) break;
     }
     if (!display) display = content.displays.firstObject;
+    return display;
+}
+
+// Runs on _startQueue.
+- (int)startCapture {
+    SCDisplay *display = [self findDisplay];
     if (!display) return -2;
+    // macOS now and then refuses to start sound. A picture without sound beats no picture.
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+    NSError *error = nil;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        _config.capturesAudio = attempt < 3;
+        error = [self startStream:filter config:_config];
+        if (!error) break;
+        usleep(200000);
+    }
+    if (error) {
+        NSLog(@"screen capture didn't start: %@", error.localizedDescription);
+        return -4;
+    }
+    if (!_config.capturesAudio) NSLog(@"streaming without sound, because macOS didn't let us capture it");
+    atomic_store(&_heardNs, _config.capturesAudio ? nowNs() : 0);
+    return 0;
+}
+
+// When macOS's recording service dies, nothing says so. But sound arrives all the time, even when
+// it's silence, so once it doesn't, the capture is gone.
+- (BOOL)isSilent {
+    uint64_t heard = atomic_load(&_heardNs);
+    return heard != 0 && nowNs() > heard + SILENT_SECONDS * NSEC_PER_SEC;
+}
+
+- (BOOL)hasStopped {
+    pthread_mutex_lock(&_lock);
+    BOOL stopped = _stopped;
+    pthread_mutex_unlock(&_lock);
+    return stopped;
+}
+
+// Starts the capture again after macOS stopped it. Meanwhile the client keeps getting the last
+// picture. Runs on _startQueue.
+- (BOOL)recover {
+    uint64_t end = nowNs() + RECOVER_SECONDS * NSEC_PER_SEC;
+    while (![self hasStopped] && nowNs() < end) {
+        IOPMAssertionID activity = kIOPMNullAssertionID;
+        IOPMAssertionDeclareUserActivity(CFSTR("Blood Sun is streaming"), kIOPMUserActiveLocal, &activity);
+        if ([self startCapture] == 0) {
+            [self requestKeyframe];
+            return YES;
+        }
+        usleep(RETRY_MS * 1000);
+    }
+    return NO;
+}
+
+- (int)startDisplay:(CGDirectDisplayID)wanted
+              width:(int)width
+             height:(int)height
+                fps:(int)fps
+               kbps:(int)kbps
+               hevc:(BOOL)hevc
+                csc:(int)csc {
+    _wanted = wanted;
+    _fps = MAX(fps, 1);
+    _wantKeyframe = YES;
+    BOOL fullRange = csc & 1, bt709 = (csc >> 1) != 0;
+
     if ([self startEncoder:hevc width:width height:height kbps:kbps bt709:bt709] != 0) return -3;
 
     SCStreamConfiguration *config = [SCStreamConfiguration new];
@@ -270,20 +341,11 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
     config.sampleRate = SAMPLE_RATE;
     config.channelCount = 2;
 
-    // macOS now and then refuses to start sound. A picture without sound beats no picture.
-    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-    NSError *error = nil;
-    for (int attempt = 0; attempt < 4; attempt++) {
-        config.capturesAudio = attempt < 3;
-        error = [self startStream:filter config:config];
-        if (!error) break;
-        usleep(200000);
-    }
-    if (error) {
-        NSLog(@"screen capture didn't start: %@", error.localizedDescription);
-        return -4;
-    }
-    if (!config.capturesAudio) NSLog(@"streaming without sound, because macOS didn't let us capture it");
+    _config = config;
+
+    __block int result = 0;
+    dispatch_sync(_startQueue, ^{ result = [self startCapture]; });
+    if (result != 0) return result;
 
     // ScreenCaptureKit is silent while nothing changes. Sending the last image again sharpens it
     // and answers keyframe requests.
@@ -292,7 +354,15 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
     dispatch_source_set_timer(_idleTimer, DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC, NSEC_PER_MSEC);
     dispatch_source_set_event_handler(_idleTimer, ^{
         FSCapture *me = weak;
-        if (!me || !me->_lastImage) return;
+        if (!me) return;
+        if ([me isSilent] && !atomic_exchange(&me->_checking, true)) {
+            dispatch_async(me->_startQueue, ^{
+                // It may have come back while this waited for its turn.
+                if ([me isSilent]) [me lost:@"macOS stopped sending it" forGood:NO];
+                atomic_store(&me->_checking, false);
+            });
+        }
+        if (!me->_lastImage) return;
         uint64_t idle = nowNs() - me->_lastSubmitNs;
         uint64_t limit = me->_wantKeyframe ? NSEC_PER_SEC / (uint64_t)me->_fps : IDLE_MS * NSEC_PER_MSEC;
         if (idle >= limit) [me submit:me->_lastImage];
@@ -311,6 +381,7 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
         _lastImage = image;
         [self submit:image];
     } else if (type == SCStreamOutputTypeAudio) {
+        atomic_store(&_heardNs, nowNs());
         [self storeAudio:sample];
     }
 }
@@ -353,8 +424,24 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    if (stream != _stream) return;  // an attempt that never started
-    NSLog(@"screen capture stopped: %@", error.localizedDescription);
+    dispatch_async(_startQueue, ^{
+        // Only the stream that's running counts, not an attempt that never started.
+        if (stream != self->_stream) return;
+        // Someone can also stop it on purpose, in macOS's own menu.
+        [self lost:error.localizedDescription forGood:error.code == SCStreamErrorUserStopped];
+    });
+}
+
+// Runs on _startQueue.
+- (void)lost:(NSString *)why forGood:(BOOL)forGood {
+    if ([self hasStopped]) return;
+    NSLog(@"screen capture stopped: %@", why);
+    [_stream stopCaptureWithCompletionHandler:nil];
+    _stream = nil;
+    if (!forGood && [self recover]) {
+        NSLog(@"screen capture is back");
+        return;
+    }
     pthread_mutex_lock(&_lock);
     _failed = YES;
     pthread_cond_broadcast(&_frameReady);
@@ -411,11 +498,13 @@ static void setInt(VTCompressionSessionRef s, CFStringRef key, int64_t value) {
     pthread_cond_broadcast(&_frameReady);
     pthread_cond_broadcast(&_audioReady);
     pthread_mutex_unlock(&_lock);
-    if (_stream) {
+    dispatch_sync(_startQueue, ^{
+        if (!self->_stream) return;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        [_stream stopCaptureWithCompletionHandler:^(NSError *error) { dispatch_semaphore_signal(done); }];
+        [self->_stream stopCaptureWithCompletionHandler:^(NSError *error) { dispatch_semaphore_signal(done); }];
         dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-    }
+        self->_stream = nil;
+    });
     dispatch_sync(_videoQueue, ^{
         if (self->_idleTimer) dispatch_source_cancel(self->_idleTimer);
         if (self->_encoder) {
