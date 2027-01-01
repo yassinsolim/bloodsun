@@ -80,7 +80,7 @@ Delay from drawing something on the screen to the encoded picture reaching the c
 
 That's with **Mirror**, which shows what Sunshine shows. **Desktop** in an iPhone's shape (2796 by 1290 at 60 fps) took 16 to 17 ms.
 
-Blood Sun used 6 to 9% of one CPU core and up to 47 MB of memory. The Sunshine pre-release used 9 to 13% and up to 93 MB.
+Blood Sun used 6 to 9% of one CPU core and up to 47 MB of memory. The Sunshine pre-release used 9 to 13% and up to 93 MB. That was Blood Sun in a terminal. The app used up to 114 MB, because it also loads what macOS needs for windows.
 
 The host and the client ran on the same Mac (M5, macOS 26), so this leaves out the network, decoding and the client's screen. Blood Sun and the pre-release took turns for three rounds of 8 seconds per stream; the stable version had one round. The gap to the pre-release is about 2 ms, and single rounds varied by up to 3 ms, so treat those two as close. Both set up Apple's encoder the same way, which Sunshine's developers worked out first. Sunshine also does far more than Blood Sun.
 
